@@ -45,16 +45,20 @@ class Preset:
 
 
 # Microbenchmarked Blackhole p150a presets for Muse-Glimmer-1.5-30B
-# (H=6656 kt=208, I=19968 kt=624, QKV=4608, AttnGate=4096).
+# (H=6656 kt=208, I=19968 kt=624, QKV+Gate=8704, AttnOut=6656, DFlash FC=33280->6656).
 PRESETS = {
     "mlp_gate_up": Preset(cores_per_bank=4, w=4, kb=8, slots=3, outstanding=2, glu=True),
     "mlp_down": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False),
     "dflash_mlp_gate_up": Preset(cores_per_bank=3, w=4, kb=8, slots=3, outstanding=2, glu=True),
     "dflash_mlp_down": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False),
-    "attn_qkv": Preset(cores_per_bank=1, w=4, kb=8, slots=3, outstanding=2, glu=False),
-    "attn_gate": Preset(cores_per_bank=1, w=4, kb=8, slots=3, outstanding=2, glu=False),
-    "attn_out": Preset(cores_per_bank=1, w=4, kb=8, slots=3, outstanding=2, glu=False),
-    "dflash_kv": Preset(cores_per_bank=2, w=1, kb=8, slots=3, outstanding=2, glu=False),
+    "attn_qkv_gate": Preset(cores_per_bank=2, w=2, kb=8, slots=3, outstanding=2, glu=False),
+    "attn_qkv": Preset(cores_per_bank=2, w=2, kb=8, slots=3, outstanding=2, glu=False),
+    "attn_gate": Preset(cores_per_bank=2, w=2, kb=8, slots=3, outstanding=2, glu=False),
+    "attn_out": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False),
+    "dflash_fc": Preset(cores_per_bank=2, w=2, kb=8, slots=3, outstanding=2, glu=False),
+    "dflash_qkv": Preset(cores_per_bank=2, w=2, kb=8, slots=3, outstanding=2, glu=False),
+    "dflash_kv": Preset(cores_per_bank=1, w=4, kb=8, slots=3, outstanding=2, glu=False),
+    "dflash_out": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False),
 }
 
 

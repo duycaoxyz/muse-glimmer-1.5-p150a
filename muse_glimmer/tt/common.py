@@ -16,6 +16,31 @@ from muse_glimmer.tt.model_config import MuseGlimmerModelArgs
 DEFAULT_MODEL_PATH = os.getenv("MUSE_TARGET_DIR", "./weights/Muse-Glimmer-1.5-30B")
 
 
+def resolve_kv_cache_dtypes(kv_cache_dtype, max_seq_len: int | None = None):
+    """Return (swa_dtype, global_dtype) from 'auto'|'hybrid'|'bf16'|'bfp8' or a TTNN dtype.
+
+    With ring-buffered SWA KV (39 layers = 327 MB constant), 'auto' uses full BF16 up to
+    128K context (3.8 GB at 64K, 7.3 GB at 128K) for highest speculative acceptance and
+    switches the 13 global layers to BFP8 ('hybrid') above 128K to fit 256K-512K context.
+    """
+    if isinstance(kv_cache_dtype, str):
+        key = kv_cache_dtype.strip().lower()
+        if key == "auto":
+            if max_seq_len is not None and max_seq_len > 131072:
+                return ttnn.bfloat16, ttnn.bfloat8_b
+            return ttnn.bfloat16, ttnn.bfloat16
+        if key == "hybrid":
+            return ttnn.bfloat16, ttnn.bfloat8_b
+        if key == "bf16":
+            return ttnn.bfloat16, ttnn.bfloat16
+        if key == "bfp8":
+            return ttnn.bfloat8_b, ttnn.bfloat8_b
+        raise ValueError(
+            f"Unsupported kv_cache_dtype={kv_cache_dtype!r}; expected 'auto', 'hybrid', 'bf16', or 'bfp8'"
+        )
+    return kv_cache_dtype, kv_cache_dtype
+
+
 def create_tt_model(
     mesh_device,
     max_seq_len=2048,
@@ -23,13 +48,19 @@ def create_tt_model(
     attention_dtype=ttnn.bfloat8_b,
     mlp_dtype=ttnn.bfloat4_b,
     lm_head_dtype=ttnn.bfloat8_b,
-    kv_cache_dtype=ttnn.bfloat16,
+    kv_cache_dtype="auto",
+    global_kv_cache_dtype=None,
     mlp_bfp8_layers=None,
     mlp_down_bfp8_layers=None,
     stream_decode: bool = True,
+    swa_ring_buffer: bool = True,
 ):
     if mesh_device.get_num_devices() != 1:
         raise ValueError(f"Muse Glimmer supports one device only, got {mesh_device.get_num_devices()}")
+
+    swa_kv_dtype, resolved_global = resolve_kv_cache_dtypes(kv_cache_dtype, max_seq_len=max_seq_len)
+    if global_kv_cache_dtype is not None:
+        resolved_global = global_kv_cache_dtype
 
     model_path = model_path or os.getenv("HF_MODEL") or os.getenv("MUSE_GLIMMER_MODEL_PATH") or DEFAULT_MODEL_PATH
     model_args = MuseGlimmerModelArgs.from_hf_path(model_path)
@@ -46,9 +77,11 @@ def create_tt_model(
         mlp_cache_path=str(model_args.weight_cache_path(model_path, mlp_dtype)),
         max_seq_len=max_seq_len,
         create_kv_cache=True,
-        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_dtype=swa_kv_dtype,
+        global_kv_cache_dtype=resolved_global,
         mlp_bfp8_layers=mlp_bfp8_layers,
         mlp_down_bfp8_layers=mlp_down_bfp8_layers,
         stream_decode=stream_decode,
+        swa_ring_buffer=swa_ring_buffer,
     )
     return model_args, model, model.tt_kv_cache, state_dict

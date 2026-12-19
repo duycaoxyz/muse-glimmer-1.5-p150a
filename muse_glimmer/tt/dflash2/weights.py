@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Muse Glimmer 1.5 DFlash2 weight loading (standard or DRAM-streaming MLP)."""
+"""Muse Glimmer 1.5 DFlash2 weight loading (standard or DRAM-streaming MLP, attention & fc)."""
 
 from __future__ import annotations
 
@@ -28,9 +28,9 @@ from .conv import TtDynamicCausalConv
 class DFlash2LayerWeights:
     input_layernorm: ttnn.Tensor
     post_attention_layernorm: ttnn.Tensor
-    qkv_proj: ttnn.Tensor
-    kv_proj: ttnn.Tensor
-    o_proj: ttnn.Tensor
+    qkv_proj: ttnn.Tensor | None
+    kv_proj: ttnn.Tensor | None
+    o_proj: ttnn.Tensor | None
     q_norm: ttnn.Tensor
     k_norm: ttnn.Tensor
     mlp_gate: ttnn.Tensor | None
@@ -42,15 +42,23 @@ class DFlash2LayerWeights:
     stream_mlp_down: StreamDecodeMatmul | None = None
     unstream_mlp_gate_up: StreamUnstreamer | None = None
     unstream_mlp_down: StreamUnstreamer | None = None
+    stream_qkv: StreamDecodeMatmul | None = None
+    unstream_qkv: StreamUnstreamer | None = None
+    stream_kv: StreamDecodeMatmul | None = None
+    unstream_kv: StreamUnstreamer | None = None
+    stream_out: StreamDecodeMatmul | None = None
+    unstream_out: StreamUnstreamer | None = None
 
 
 @dataclass(frozen=True)
 class DFlash2Weights:
-    fc: ttnn.Tensor
+    fc: ttnn.Tensor | None
     hidden_norm: ttnn.Tensor
     final_norm: ttnn.Tensor
     selector_hidden_proj: ttnn.Tensor
     layers: list[DFlash2LayerWeights]
+    stream_fc: StreamDecodeMatmul | None = None
+    unstream_fc: StreamUnstreamer | None = None
 
 
 def load_dflash2_weights(
@@ -75,8 +83,7 @@ def load_dflash2_weights(
     cache_root.mkdir(parents=True, exist_ok=True)
 
     use_stream_mlp = bool(stream_decode)
-    gu_preset = None
-    dn_preset = None
+    gu_preset = dn_preset = None
     if use_stream_mlp:
         try:
             gu_preset = choose_preset_for_shape(
@@ -87,6 +94,28 @@ def load_dflash2_weights(
             )
         except ValueError:
             use_stream_mlp = False
+
+    q_dim = config.num_attention_heads * config.head_dim
+    kv_dim = config.num_key_value_heads * config.head_dim
+    qkv_dim = q_dim + 2 * kv_dim
+    use_stream_attn = bool(stream_decode)
+    qkv_preset = kv_preset = out_preset = None
+    if use_stream_attn:
+        try:
+            qkv_preset = choose_preset_for_shape(config.hidden_size, qkv_dim, glu=False, base=PRESETS["dflash_qkv"])
+            kv_preset = choose_preset_for_shape(config.hidden_size, 2 * kv_dim, glu=False, base=PRESETS["dflash_kv"])
+            out_preset = choose_preset_for_shape(q_dim, config.hidden_size, glu=False, base=PRESETS["dflash_out"])
+        except ValueError:
+            use_stream_attn = False
+
+    fc_in_dim = len(config.target_layer_ids) * config.hidden_size
+    use_stream_fc = bool(stream_decode)
+    fc_preset = None
+    if use_stream_fc:
+        try:
+            fc_preset = choose_preset_for_shape(fc_in_dim, config.hidden_size, glu=False, base=PRESETS["dflash_fc"])
+        except ValueError:
+            use_stream_fc = False
 
     def matmul(key: str, dtype, cache_key: str | None = None):
         stem = get_cache_file_name(cache_root, cache_key or key)
@@ -106,7 +135,6 @@ def load_dflash2_weights(
         stem = get_cache_file_name(cache_root, cache_key or key)
         host = cached_tensor_placeholder(stem, ttnn.bfloat16, ttnn.TILE_LAYOUT)
         if host is None:
-            # TILE [1, 1, 1, dim] enables TTNN's large-tensor RMSNorm path so fp32 intermediates stay within L1.
             host = source[key].to(torch.bfloat16).reshape(1, 1, 1, -1).contiguous()
         return ttnn.as_tensor(
             host,
@@ -152,19 +180,77 @@ def load_dflash2_weights(
             proj_cfg=proj_cfg,
         )
 
-    mlp_fidelity = ttnn.MathFidelity.HiFi2  # DFlash2 outlier channels need HiFi2 + FP32 DEST
+    stream_fidelity = ttnn.MathFidelity.HiFi2  # DFlash2 outlier channels need HiFi2 + FP32 DEST
 
     layers = []
     for layer_idx in range(config.num_hidden_layers):
         prefix = f"layers.{layer_idx}"
-        q_proj = matmul(f"{prefix}.self_attn.q_proj.weight", attention_dtype)
-        k_proj = matmul(f"{prefix}.self_attn.k_proj.weight", attention_dtype)
-        v_proj = matmul(f"{prefix}.self_attn.v_proj.weight", attention_dtype)
-        qkv_proj = ttnn.concat([q_proj, k_proj, v_proj], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        kv_proj = ttnn.concat([k_proj, v_proj], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(q_proj)
-        ttnn.deallocate(k_proj)
-        ttnn.deallocate(v_proj)
+        if use_stream_attn:
+            qkv_stem = get_cache_file_name(cache_root, f"{prefix}.self_attn.qkv_proj.{qkv_preset.tag}")
+            kv_stem = get_cache_file_name(cache_root, f"{prefix}.self_attn.kv_proj.{kv_preset.tag}")
+            o_stem = get_cache_file_name(cache_root, f"{prefix}.self_attn.o_proj.{out_preset.tag}")
+
+            qkv_host = cached_tensor_placeholder(qkv_stem, attention_dtype, ttnn.TILE_LAYOUT)
+            kv_host = cached_tensor_placeholder(kv_stem, attention_dtype, ttnn.TILE_LAYOUT)
+            if qkv_host is None or kv_host is None:
+                wq_t = source[f"{prefix}.self_attn.q_proj.weight"].transpose(-2, -1)
+                wk_t = source[f"{prefix}.self_attn.k_proj.weight"].transpose(-2, -1)
+                wv_t = source[f"{prefix}.self_attn.v_proj.weight"].transpose(-2, -1)
+                if qkv_host is None:
+                    qkv_host = stream_weight_torch(torch.cat([wq_t, wk_t, wv_t], dim=-1), qkv_preset)
+                if kv_host is None:
+                    kv_host = stream_weight_torch(torch.cat([wk_t, wv_t], dim=-1), kv_preset)
+                del wq_t, wk_t, wv_t
+
+            qkv_w = ttnn.as_tensor(
+                qkv_host,
+                device=mesh_device,
+                dtype=attention_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                cache_file_name=qkv_stem,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            kv_w = ttnn.as_tensor(
+                kv_host,
+                device=mesh_device,
+                dtype=attention_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                cache_file_name=kv_stem,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            del qkv_host, kv_host
+
+            o_host = cached_tensor_placeholder(o_stem, attention_dtype, ttnn.TILE_LAYOUT)
+            if o_host is None:
+                o_host = stream_weight_torch(source[f"{prefix}.self_attn.o_proj.weight"].transpose(-2, -1), out_preset)
+            o_w = ttnn.as_tensor(
+                o_host,
+                device=mesh_device,
+                dtype=attention_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                cache_file_name=o_stem,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            del o_host
+
+            qkv_proj = kv_proj = o_proj = None
+            stream_qkv = StreamDecodeMatmul(mesh_device, qkv_w, qkv_preset, math_fidelity=stream_fidelity, pad_zero=True)
+            unstream_qkv = StreamUnstreamer(mesh_device, qkv_w, qkv_preset)
+            stream_kv = StreamDecodeMatmul(mesh_device, kv_w, kv_preset, math_fidelity=stream_fidelity, pad_zero=True)
+            unstream_kv = StreamUnstreamer(mesh_device, kv_w, kv_preset)
+            stream_out = StreamDecodeMatmul(mesh_device, o_w, out_preset, math_fidelity=stream_fidelity, pad_zero=True)
+            unstream_out = StreamUnstreamer(mesh_device, o_w, out_preset)
+        else:
+            q_proj = matmul(f"{prefix}.self_attn.q_proj.weight", attention_dtype)
+            k_proj = matmul(f"{prefix}.self_attn.k_proj.weight", attention_dtype)
+            v_proj = matmul(f"{prefix}.self_attn.v_proj.weight", attention_dtype)
+            qkv_proj = ttnn.concat([q_proj, k_proj, v_proj], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            kv_proj = ttnn.concat([k_proj, v_proj], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(q_proj)
+            ttnn.deallocate(k_proj)
+            ttnn.deallocate(v_proj)
+            o_proj = matmul(f"{prefix}.self_attn.o_proj.weight", attention_dtype)
+            stream_qkv = unstream_qkv = stream_kv = unstream_kv = stream_out = unstream_out = None
 
         if use_stream_mlp:
             gu_stem = get_cache_file_name(cache_root, f"{prefix}.mlp.gate_up_proj.{gu_preset.tag}")
@@ -196,8 +282,8 @@ def load_dflash2_weights(
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             mlp_gate = mlp_up = mlp_down = None
-            stream_gu = StreamDecodeMatmul(mesh_device, gu_w, gu_preset, math_fidelity=mlp_fidelity, pad_zero=True)
-            stream_dn = StreamDecodeMatmul(mesh_device, dn_w, dn_preset, math_fidelity=mlp_fidelity, pad_zero=True)
+            stream_gu = StreamDecodeMatmul(mesh_device, gu_w, gu_preset, math_fidelity=stream_fidelity, pad_zero=True)
+            stream_dn = StreamDecodeMatmul(mesh_device, dn_w, dn_preset, math_fidelity=stream_fidelity, pad_zero=True)
             unstream_gu = StreamUnstreamer(mesh_device, gu_w, gu_preset)
             unstream_dn = StreamUnstreamer(mesh_device, dn_w, dn_preset)
         else:
@@ -212,7 +298,7 @@ def load_dflash2_weights(
                 post_attention_layernorm=norm(f"{prefix}.post_attention_layernorm.weight"),
                 qkv_proj=qkv_proj,
                 kv_proj=kv_proj,
-                o_proj=matmul(f"{prefix}.self_attn.o_proj.weight", attention_dtype),
+                o_proj=o_proj,
                 q_norm=norm(f"{prefix}.self_attn.q_norm.weight"),
                 k_norm=norm(f"{prefix}.self_attn.k_norm.weight"),
                 mlp_gate=mlp_gate,
@@ -224,18 +310,47 @@ def load_dflash2_weights(
                 stream_mlp_down=stream_dn,
                 unstream_mlp_gate_up=unstream_gu,
                 unstream_mlp_down=unstream_dn,
+                stream_qkv=stream_qkv,
+                unstream_qkv=unstream_qkv,
+                stream_kv=stream_kv,
+                unstream_kv=unstream_kv,
+                stream_out=stream_out,
+                unstream_out=unstream_out,
             )
         )
 
     fc_key = "fc.weight" if "fc.weight" in source else "encoder.fc.weight"
     hidden_norm_key = "hidden_norm.weight" if "hidden_norm.weight" in source else "encoder.output_norm_enc.weight"
 
+    if use_stream_fc:
+        fc_stem = get_cache_file_name(cache_root, f"fc.weight.{fc_preset.tag}")
+        fc_host = cached_tensor_placeholder(fc_stem, fc_dtype, ttnn.TILE_LAYOUT)
+        if fc_host is None:
+            fc_host = stream_weight_torch(source[fc_key].transpose(-2, -1), fc_preset)
+        fc_w = ttnn.as_tensor(
+            fc_host,
+            device=mesh_device,
+            dtype=fc_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            cache_file_name=fc_stem,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        del fc_host
+        fc_tensor = None
+        stream_fc = StreamDecodeMatmul(mesh_device, fc_w, fc_preset, math_fidelity=stream_fidelity, pad_zero=True)
+        unstream_fc = StreamUnstreamer(mesh_device, fc_w, fc_preset)
+    else:
+        fc_tensor = matmul(fc_key, fc_dtype, "fc.weight")
+        stream_fc = unstream_fc = None
+
     weights = DFlash2Weights(
-        fc=matmul(fc_key, fc_dtype, "fc.weight"),
+        fc=fc_tensor,
         hidden_norm=norm(hidden_norm_key, "hidden_norm.weight"),
         final_norm=norm("norm.weight"),
         selector_hidden_proj=matmul("candidate_selector.hidden_projection.weight", ttnn.bfloat16),
         layers=layers,
+        stream_fc=stream_fc,
+        unstream_fc=unstream_fc,
     )
     source.close()
     return weights

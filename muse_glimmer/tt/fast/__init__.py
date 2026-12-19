@@ -14,19 +14,21 @@ from .decode_matmul import (
     stream_weight_torch,
 )
 from .head import (
-    FastHead,
     HEAD_PRESET_BFP4,
     HEAD_PRESET_BFP8,
+    FastHead,
     choose_head_preset,
     head_weight_from_state_dict,
     head_weight_torch,
     pad_vocab_for_stream,
 )
+from .rms_norm import FastRMSNormOp
 from .unstream import StreamUnstreamer
 
 __all__ = [
     "CachedProgram",
     "FastHead",
+    "FastRMSNormOp",
     "HEAD_PRESET_BFP4",
     "HEAD_PRESET_BFP8",
     "PRESETS",

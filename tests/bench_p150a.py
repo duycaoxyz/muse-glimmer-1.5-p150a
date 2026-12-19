@@ -28,7 +28,9 @@ def main():
     )
     parser.add_argument("--max-seq-len", type=int, default=65536)
     parser.add_argument("--dflash-mlp-dtype", choices=("bfp4", "bfp8"), default="bfp8")
-    parser.add_argument("--kv-cache-dtype", choices=("bf16", "bfp8"), default="bf16")
+    parser.add_argument("--kv-cache-dtype", choices=("auto", "hybrid", "bf16", "bfp8"), default="auto")
+    parser.add_argument("--prefill-chunk-size", type=int, default=2048)
+    parser.add_argument("--prefix-cache-snapshots", type=int, default=0)
     parser.add_argument("--lm-head-dtype", choices=("bfp8", "bfp4"), default="bfp8")
     parser.add_argument("--lm-head-cpu-rescore", action="store_true")
     parser.add_argument("--no-stream-decode", action="store_true")
@@ -43,7 +45,7 @@ def main():
 
     trace_mode = "none" if args.no_trace else ("all" if args.use_trace else args.trace_mode)
     mlp_dtype = ttnn.bfloat8_b if args.dflash_mlp_dtype == "bfp8" else ttnn.bfloat4_b
-    kv_cache_dtype = ttnn.bfloat8_b if args.kv_cache_dtype == "bfp8" else ttnn.bfloat16
+    kv_cache_dtype = args.kv_cache_dtype
     lm_head_dtype = ttnn.bfloat4_b if args.lm_head_dtype == "bfp4" else ttnn.bfloat8_b
     t_load0 = time.perf_counter()
     dev = ttnn.open_mesh_device(
@@ -55,6 +57,7 @@ def main():
         "use_dflash": not args.no_dflash,
         "dflash_mlp_dtype": args.dflash_mlp_dtype,
         "kv_cache_dtype": args.kv_cache_dtype,
+        "prefill_chunk_size": args.prefill_chunk_size,
         "lm_head_dtype": args.lm_head_dtype,
         "lm_head_cpu_rescore": args.lm_head_cpu_rescore,
         "stream_decode": not args.no_stream_decode,
@@ -76,6 +79,8 @@ def main():
             lm_head_dtype=lm_head_dtype,
             lm_head_cpu_rescore=args.lm_head_cpu_rescore,
             stream_decode=not args.no_stream_decode,
+            prefill_chunk_size=args.prefill_chunk_size,
+            prefix_cache_snapshots=args.prefix_cache_snapshots,
             spec_min_accept=args.spec_min_accept,
         )
         load_s = time.perf_counter() - t_load0
@@ -136,6 +141,8 @@ def main():
             row = {
                 "name": name,
                 "prompt_tokens": res.prompt_tokens,
+                "cached_prompt_tokens": res.cached_prompt_tokens,
+                "prefilled_prompt_tokens": res.prefilled_prompt_tokens,
                 "completion_tokens": len(res.token_ids),
                 "ar_decode_tokens": res.ar_decode_tokens,
                 "prefill_seconds": round(res.prefill_seconds, 3),

@@ -216,9 +216,130 @@ class DFlash2Drafter:
         cache.physical_length = 0
         cache.chunks.clear()
 
-    def _project_anchor_hidden(self, aux_hiddens_concat):
+    def rewind_anchor_cache(self, cache: DFlash2AnchorCache, target_len: int) -> bool:
+        """Rewind a dynamic anchor cache to target_len in place if covered by retained chunks."""
+        if target_len < 0 or target_len > cache.length:
+            return False
+        if target_len == cache.length:
+            return True
+        if target_len == 0:
+            self.clear_anchor_cache(cache)
+            return True
+        if target_len < cache.start_position:
+            return False
+        keep_logical = target_len - cache.start_position
+        if keep_logical == 0:
+            self.clear_anchor_cache(cache)
+            return False
+        new_chunks: list[tuple[int, int]] = []
+        new_phys = 0
+        rem = keep_logical
+        for logical_rows, physical_rows in cache.chunks:
+            if rem <= 0:
+                break
+            if logical_rows <= rem:
+                new_chunks.append((logical_rows, physical_rows))
+                new_phys += physical_rows
+                rem -= logical_rows
+            else:
+                new_chunks.append((rem, rem))
+                new_phys += rem
+                rem = 0
+        if new_phys < cache.physical_length:
+            for i in range(self.config.num_hidden_layers):
+                if cache.k[i] is None:
+                    continue
+                k_view = ttnn.slice(
+                    cache.k[i],
+                    [0, 0, 0, 0],
+                    [1, self.config.num_key_value_heads, new_phys, self.config.head_dim],
+                )
+                v_view = ttnn.slice(
+                    cache.v[i],
+                    [0, 0, 0, 0],
+                    [1, self.config.num_key_value_heads, new_phys, self.config.head_dim],
+                )
+                new_k = ttnn.clone(k_view, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                new_v = ttnn.clone(v_view, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(cache.k[i])
+                ttnn.deallocate(cache.v[i])
+                cache.k[i], cache.v[i] = new_k, new_v
+        cache.length = target_len
+        cache.physical_length = new_phys
+        cache.chunks = new_chunks
+        return True
+
+    def snapshot_anchor_cache_to_host(self, cache: DFlash2AnchorCache) -> dict:
+        """Compact and copy the active sliding anchor cache (<= 2048 tokens) to host RAM."""
+        layers_host = []
+        for layer in range(self.config.num_hidden_layers):
+            ck = self._compact_dynamic_cache(cache, cache.k[layer])
+            cv = self._compact_dynamic_cache(cache, cache.v[layer])
+            if ck is None or cv is None:
+                layers_host.append(None)
+            else:
+                layers_host.append(
+                    (ttnn.to_torch(ck).to(torch.bfloat16).contiguous(), ttnn.to_torch(cv).to(torch.bfloat16).contiguous())
+                )
+                ttnn.deallocate(ck)
+                ttnn.deallocate(cv)
+        return {
+            "length": int(cache.length),
+            "cached_length": int(cache.cached_length),
+            "layers": layers_host,
+        }
+
+    def restore_anchor_cache_from_host(self, snap: dict) -> DFlash2AnchorCache:
+        """Restore a compacted host-RAM DFlash2 anchor cache snapshot onto device DRAM."""
+        k_list = []
+        v_list = []
+        cached_len = int(snap["cached_length"])
+        for pair in snap["layers"]:
+            if pair is None:
+                k_list.append(None)
+                v_list.append(None)
+            else:
+                kh, vh = pair
+                k_list.append(
+                    ttnn.from_torch(
+                        kh,
+                        device=self.mesh_device,
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                )
+                v_list.append(
+                    ttnn.from_torch(
+                        vh,
+                        device=self.mesh_device,
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                )
+        chunks = [(cached_len, cached_len)] if cached_len > 0 else []
+        return DFlash2AnchorCache(
+            k=k_list,
+            v=v_list,
+            length=int(snap["length"]),
+            physical_length=cached_len,
+            chunks=chunks,
+        )
+
+    def _project_anchor_hidden(self, aux_hiddens_concat, *, decode_rows: int | None = None):
         cfg = self.config
-        anchor_h = self._linear(aux_hiddens_concat, self.weights.fc, self._ck)
+        m_dim = int(aux_hiddens_concat.shape[2])
+        if self.weights.stream_fc is not None:
+            if m_dim <= ttnn.TILE_SIZE:
+                rows = int(decode_rows) if decode_rows is not None else m_dim
+                anchor_h = self.weights.stream_fc(aux_hiddens_concat, rows=rows, x_first=True)
+            else:
+                fc_w = self.weights.unstream_fc()
+                anchor_h = self._linear(aux_hiddens_concat, fc_w, self._ck)
+                fc_w.deallocate(True)
+        else:
+            anchor_h = self._linear(aux_hiddens_concat, self.weights.fc, self._ck)
         normed = ttnn.rms_norm(
             anchor_h,
             weight=self.weights.hidden_norm,
@@ -227,6 +348,43 @@ class DFlash2Drafter:
         )
         ttnn.deallocate(anchor_h)
         return normed
+
+    def _run_kv_proj(self, anchor_h, layer_w, *, decode_rows: int | None = None):
+        m_dim = int(anchor_h.shape[2])
+        if layer_w.stream_kv is not None:
+            if m_dim <= ttnn.TILE_SIZE:
+                rows = int(decode_rows) if decode_rows is not None else m_dim
+                return layer_w.stream_kv(anchor_h, rows=rows, x_first=True)
+            kv_w = layer_w.unstream_kv()
+            kv = ttnn.linear(anchor_h, kv_w, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck)
+            kv_w.deallocate(True)
+            return kv
+        return self._linear(anchor_h, layer_w.kv_proj, self._ck)
+
+    def _run_qkv_proj(self, attn_in, layer_w, *, decode_rows: int, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+        if layer_w.stream_qkv is not None:
+            if int(attn_in.shape[2]) <= ttnn.TILE_SIZE:
+                out = layer_w.stream_qkv(attn_in, rows=decode_rows, x_first=True)
+                if memory_config != ttnn.DRAM_MEMORY_CONFIG:
+                    moved = ttnn.to_memory_config(out, memory_config)
+                    ttnn.deallocate(out)
+                    return moved
+                return out
+            qkv_w = layer_w.unstream_qkv()
+            out = ttnn.linear(attn_in, qkv_w, memory_config=memory_config, compute_kernel_config=self._ck)
+            qkv_w.deallocate(True)
+            return out
+        return self._linear(attn_in, layer_w.qkv_proj, self._ck, memory_config=memory_config)
+
+    def _run_o_proj(self, attn_out, layer_w, *, decode_rows: int):
+        if layer_w.stream_out is not None:
+            if int(attn_out.shape[2]) <= ttnn.TILE_SIZE:
+                return layer_w.stream_out(attn_out, rows=decode_rows, x_first=True)
+            o_w = layer_w.unstream_out()
+            out = ttnn.linear(attn_out, o_w, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck)
+            o_w.deallocate(True)
+            return out
+        return self._linear(attn_out, layer_w.o_proj, self._ck, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def append_anchors(self, cache: DFlash2AnchorCache, aux_hiddens_concat):
         cfg = self.config
@@ -240,9 +398,7 @@ class DFlash2Drafter:
 
         for i in range(cfg.num_hidden_layers):
             layer_w = self.weights.layers[i]
-            kv = ttnn.linear(
-                anchor_h, layer_w.kv_proj, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck
-            )
+            kv = self._run_kv_proj(anchor_h, layer_w)
             kv_width = num_kv_local * head_dim
             k = ttnn.slice(kv, [0, 0, 0, 0], [1, 1, n_physical, kv_width])
             v = ttnn.slice(kv, [0, 0, 0, kv_width], [1, 1, n_physical, 2 * kv_width])
@@ -335,9 +491,7 @@ class DFlash2Drafter:
         attn_in, attn_dyn = layer_w.attention_conv.prepare(normed)
         ttnn.deallocate(normed)
 
-        qkv = ttnn.linear(
-            attn_in, layer_w.qkv_proj, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck
-        )
+        qkv = self._run_qkv_proj(attn_in, layer_w, decode_rows=block, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(attn_in)
 
         q_width = num_heads_local * head_dim
@@ -382,9 +536,7 @@ class DFlash2Drafter:
         ttnn.deallocate(v)
 
         sdpa_out = ttnn.experimental.nlp_concat_heads(sdpa_out, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        attn_out = ttnn.linear(
-            sdpa_out, layer_w.o_proj, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck
-        )
+        attn_out = self._run_o_proj(sdpa_out, layer_w, decode_rows=block)
         ttnn.deallocate(sdpa_out)
         attn_conv_out = layer_w.attention_conv.finish(attn_out, attn_dyn)
         ttnn.deallocate(attn_out)
@@ -679,7 +831,7 @@ class DFlash2Drafter:
             attn_in, attn_dyn = weights.attention_conv.prepare(normed)
             ttnn.deallocate(normed)
 
-            qkv = self._linear(attn_in, weights.qkv_proj, self._ck, memory_config=ttnn.L1_MEMORY_CONFIG)
+            qkv = self._run_qkv_proj(attn_in, weights, decode_rows=block, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(attn_in)
             q_sharded_mem = self._q_sharded_mem(qkv, qkv_dim)
             q, k, v = split_qkv_heads_prefill(qkv, cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
@@ -746,7 +898,7 @@ class DFlash2Drafter:
             # and feeds directly into attention_conv.finish without a second pad.
             attn_out_pad = ttnn.pad(attn_out, [(0, 0), (0, 0), (0, 32 - block), (0, 0)], value=0.0)
             ttnn.deallocate(attn_out)
-            attn_proj = self._linear(attn_out_pad, weights.o_proj, self._ck, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            attn_proj = self._run_o_proj(attn_out_pad, weights, decode_rows=block)
             ttnn.deallocate(attn_out_pad)
             attn_conv_out = weights.attention_conv.finish(attn_proj, attn_dyn)
             ttnn.deallocate(attn_proj)
@@ -831,11 +983,11 @@ class DFlash2Drafter:
         """Project and append accepted target taps into fixed caches."""
         cfg = self.config
         block = cfg.block_size
-        anchor_h = self._project_anchor_hidden(aux_concat)
+        anchor_h = self._project_anchor_hidden(aux_concat, decode_rows=block)
         q_sharded_mem = None
         for layer, (k_cache, v_cache) in enumerate(caches):
             weights = self.weights.layers[layer]
-            kv = self._linear(anchor_h, weights.kv_proj, self._ck)
+            kv = self._run_kv_proj(anchor_h, weights, decode_rows=block)
             kv_width = cfg.num_key_value_heads * cfg.head_dim
             k = ttnn.slice(kv, [0, 0, 0, 0], [1, 1, block, kv_width])
             v = ttnn.slice(kv, [0, 0, 0, kv_width], [1, 1, block, 2 * kv_width])

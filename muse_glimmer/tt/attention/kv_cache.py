@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Paged KV cache for the batch-1 Muse Glimmer target."""
+"""Paged KV cache (linear global + ring-buffered sliding-window) for batch-1 Muse Glimmer."""
 
 import ttnn
 
@@ -9,12 +9,38 @@ import ttnn
 PAGE_BLOCK_SIZE = 64
 
 
-def init_kv_cache(device, config, max_seq_len, cache_dtype=ttnn.bfloat16, block_size=PAGE_BLOCK_SIZE):
+def swa_ring_page_count(
+    sliding_window: int | None,
+    max_seq_len: int,
+    *,
+    min_chunk_tokens: int = 4096,
+    block_size: int = PAGE_BLOCK_SIZE,
+) -> int:
+    """Power-of-2 physical page count for a ring-buffered SWA KV cache, or 0 if linear fits."""
+    if not sliding_window or sliding_window <= 0:
+        return 0
+    total_pages = max_seq_len // block_size
+    needed = (int(sliding_window) + int(min_chunk_tokens) + block_size - 1) // block_size
+    ring_pages = 1 << (max(2, needed) - 1).bit_length()
+    if total_pages <= ring_pages:
+        return 0
+    return ring_pages
+
+
+def init_kv_cache(
+    device,
+    config,
+    max_seq_len,
+    cache_dtype=ttnn.bfloat16,
+    block_size=PAGE_BLOCK_SIZE,
+    num_pages: int | None = None,
+):
     if device.get_num_devices() != 1:
         raise ValueError("Muse Glimmer supports one device only")
     if max_seq_len % block_size:
         raise ValueError(f"max_seq_len must be divisible by the KV page size ({block_size})")
-    shape = [max_seq_len // block_size, config.num_key_value_heads, block_size, config.head_dim]
+    pages = int(num_pages) if num_pages else (max_seq_len // block_size)
+    shape = [pages, config.num_key_value_heads, block_size, config.head_dim]
 
     def allocate():
         tensor = ttnn.allocate_tensor_on_device(

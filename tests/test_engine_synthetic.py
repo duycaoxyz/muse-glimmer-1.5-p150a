@@ -187,6 +187,17 @@ def test_engine_path_a_vs_path_b_traces_and_api(tmp_path):
             assert res_b2.cached_prompt_tokens > 0
             assert len(res_b2.token_ids) == 16
 
+            # Branched LCP prefix rollback test: shares first >= 64 tokens with res_b2, diverges in tail
+            branched_msgs = [
+                {"role": "user", "content": "Hello synthetic Muse Glimmer 1.5"},
+                {"role": "assistant", "content": "Different branch reply"},
+            ]
+            res_b_branch = eng_b.generate(branched_msgs, max_new_tokens=16, reasoning_strength="low")
+            assert res_b_branch.cached_prompt_tokens >= 64, f"Expected LCP reuse >=64, got {res_b_branch.cached_prompt_tokens}"
+            eng_a._reset_session_cache()
+            res_a_branch = eng_a.generate(branched_msgs, max_new_tokens=16, reasoning_strength="low")
+            assert res_b_branch.token_ids == res_a_branch.token_ids, "Branched LCP rollback diverged from cold prefill"
+
             # FastAPI endpoints test
             client = TestClient(build_app(eng_b))
             assert client.get("/health").json()["speculator"] == "native-dflash2"

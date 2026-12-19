@@ -13,10 +13,13 @@ _TILE = ttnn.Tile((32, 32))
 _SCRATCH_CB = 0
 
 
-def packed_kv_update(k_cache, v_cache, k_new, v_new, position_idx, *, count):
+def packed_kv_update(k_cache, v_cache, k_new, v_new, position_idx, *, count, ring_pages: int = 0):
     """Write consecutive K/V rows directly into the paged BF16 or BFP8 cache without cloning pages."""
     if k_cache.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or k_new.dtype != k_cache.dtype:
         raise ValueError("packed_kv_update supports matching BF16 or BFP8 caches and inputs only")
+    ring_pages = int(ring_pages)
+    if ring_pages < 0 or (ring_pages and (ring_pages & (ring_pages - 1)) != 0):
+        raise ValueError(f"ring_pages must be 0 or a power of 2, got {ring_pages}")
     is_bfp8 = int(k_cache.dtype == ttnn.bfloat8_b)
     num_heads = int(k_cache.shape[1])
     page_size = int(k_cache.shape[2])
@@ -64,6 +67,7 @@ def packed_kv_update(k_cache, v_cache, k_new, v_new, position_idx, *, count):
             ("num_heads", num_heads),
             ("width_tiles", width_tiles),
             ("is_bfp8", is_bfp8),
+            ("ring_pages", ring_pages),
         ],
         common_runtime_args=runtime_args,
         config=ttnn.ReaderConfigDescriptor(),

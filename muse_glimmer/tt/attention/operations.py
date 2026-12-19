@@ -48,6 +48,37 @@ def apply_qkv_projection(hidden_states, weights, memory_config=None):
     return _attn_linear(hidden_states, weights.wqkv, memory_config=memory_config)
 
 
+def apply_qkv_and_gate_projection(
+    hidden_states,
+    weights,
+    *,
+    is_decode: bool,
+    decode_rows: int | None = None,
+    qkv_memory_config=None,
+):
+    """Compute (xqkv, gate) in a single fused matmul when stream_wqkv_gate is available."""
+    if weights.stream_wqkv_gate is not None:
+        m_dim = int(hidden_states.shape[2])
+        if is_decode and m_dim <= ttnn.TILE_SIZE:
+            rows = int(decode_rows) if decode_rows is not None else m_dim
+            qg = weights.stream_wqkv_gate(hidden_states, rows=rows, x_first=True)
+        else:
+            qg_w = weights.unstream_wqkv_gate()
+            qg = _attn_linear(hidden_states, qg_w, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            qg_w.deallocate(True)
+        qkv_dim = weights.qkv_dim
+        gate_dim = weights.gate_dim
+        rows_out = int(qg.shape[2])
+        qkv_mem = qkv_memory_config or ttnn.DRAM_MEMORY_CONFIG
+        xqkv = ttnn.slice(qg, [0, 0, 0, 0], [1, 1, rows_out, qkv_dim], memory_config=qkv_mem)
+        gate = ttnn.slice(
+            qg, [0, 0, 0, qkv_dim], [1, 1, rows_out, qkv_dim + gate_dim], memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        qg.deallocate(True)
+        return xqkv, gate
+    return apply_qkv_projection(hidden_states, weights, memory_config=qkv_memory_config), None
+
+
 def split_qkv_heads_decode(xqkv, config):
     if xqkv.memory_config().buffer_type == ttnn.BufferType.DRAM:
         xqkv = ttnn.to_memory_config(xqkv, ttnn.L1_MEMORY_CONFIG)
@@ -92,11 +123,30 @@ def concat_heads(tensor, is_decode_mode, memory_config=ttnn.DRAM_MEMORY_CONFIG):
     return ttnn.experimental.nlp_concat_heads(tensor, memory_config=memory_config)
 
 
-def apply_output_projection(tensor, weights, normalized_hidden_states):
-    gate = _attn_linear(normalized_hidden_states, weights.gate_proj)
+def apply_output_projection(
+    tensor,
+    weights,
+    normalized_hidden_states,
+    *,
+    gate=None,
+    is_decode: bool = False,
+    decode_rows: int | None = None,
+):
+    if gate is None:
+        gate = _attn_linear(normalized_hidden_states, weights.gate_proj)
     gated = ttnn.multiply(tensor, gate, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
     tensor.deallocate(True)
     gate.deallocate(True)
-    output = _attn_linear(gated, weights.o_proj)
+    if weights.stream_o_proj is not None:
+        m_dim = int(gated.shape[2])
+        if is_decode and m_dim <= ttnn.TILE_SIZE:
+            rows = int(decode_rows) if decode_rows is not None else m_dim
+            output = weights.stream_o_proj(gated, rows=rows, x_first=True)
+        else:
+            o_w = weights.unstream_o_proj()
+            output = _attn_linear(gated, o_w)
+            o_w.deallocate(True)
+    else:
+        output = _attn_linear(gated, weights.o_proj)
     gated.deallocate(True)
     return output

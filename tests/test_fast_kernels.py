@@ -258,3 +258,212 @@ def test_packed_kv_update_bfp8_cross_page(mesh_device):
     assert ok_k and ok_v, f"BFP8 packed_kv_update PCC too low: K={pcc_k:.6f}, V={pcc_v:.6f}"
     for t in (k_cache, v_cache, k_new, v_new, pos_tt):
         ttnn.deallocate(t)
+
+
+def test_fast_rmsnorm_standalone_and_fused(mesh_device):
+    """Verify 8-core bank-striped FastRMSNormOp (standalone and fused PostNorm+Add+PreNorm) + trace."""
+    from muse_glimmer.tt.fast import FastRMSNormOp
+
+    torch.manual_seed(29)
+    H = 6656
+    eps1, eps2 = 1e-5, 1e-5
+    sub = torch.randn(1, 1, 32, H, dtype=torch.bfloat16) * 2.5
+    x = torch.randn(1, 1, 32, H, dtype=torch.bfloat16) * 1.5
+    w1 = (torch.randn(1, 1, 1, H, dtype=torch.bfloat16) * 0.2 + 1.0).contiguous()
+    w2 = (torch.randn(1, 1, 1, H, dtype=torch.bfloat16) * 0.2 + 1.0).contiguous()
+
+    def ref_rms(t, w, eps):
+        tf = t.float()
+        return tf * torch.rsqrt(tf.pow(2).mean(dim=-1, keepdim=True) + eps) * w.float()
+
+    ref_standalone = ref_rms(sub, w1, eps1)
+    ref_xnew = x.float() + ref_standalone
+    ref_next = ref_rms(ref_xnew, w2, eps2)
+
+    sub_tt = ttnn.from_torch(sub, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    x_tt = ttnn.from_torch(x, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    w1_tt = ttnn.from_torch(w1, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    w2_tt = ttnn.from_torch(w2, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    op_standalone = FastRMSNormOp(mesh_device, H, eps1, fused=False)
+    out_std_tt = op_standalone(sub_tt, w1_tt)
+    out_std = ttnn.to_torch(out_std_tt).float()
+    ok_s, pcc_s = comp_pcc(ref_standalone, out_std, 0.9999)
+    assert ok_s, f"FastRMSNormOp standalone PCC={pcc_s:.6f}"
+
+    op_fused = FastRMSNormOp(mesh_device, H, eps1, eps2, fused=True)
+    out_x_tt, out_n_tt = op_fused(sub_tt, w1_tt, x=x_tt, w2=w2_tt)
+    out_x = ttnn.to_torch(out_x_tt).float()
+    out_n = ttnn.to_torch(out_n_tt).float()
+    ok_x, pcc_x = comp_pcc(ref_xnew, out_x, 0.9999)
+    ok_n, pcc_n = comp_pcc(ref_next, out_n, 0.9999)
+    assert ok_x and ok_n, f"FastRMSNormOp fused PCC too low: x={pcc_x:.6f}, norm={pcc_n:.6f}"
+
+    # Verify Metal trace capture & replay
+    ttnn.synchronize_device(mesh_device)
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    op_fused(sub_tt, w1_tt, x=x_tt, w2=w2_tt, out_x=out_x_tt, out_norm=out_n_tt)
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+    traced_x = ttnn.to_torch(out_x_tt).float()
+    traced_n = ttnn.to_torch(out_n_tt).float()
+    ttnn.release_trace(mesh_device, tid)
+    assert torch.equal(traced_x, out_x) and torch.equal(traced_n, out_n), "Traced FastRMSNormOp mismatch"
+
+    for t in (sub_tt, x_tt, w1_tt, w2_tt, out_std_tt, out_x_tt, out_n_tt):
+        ttnn.deallocate(t)
+
+
+def test_ring_buffered_swa_kv_prefill_and_decode(mesh_device):
+    """Verify ring-buffered SWA KV cache across wrap boundary (> ring_pages*64) in prefill and decode."""
+    from types import SimpleNamespace
+    from muse_glimmer.tt.attention.kv_cache import PAGE_BLOCK_SIZE, init_kv_cache, swa_ring_page_count
+    from muse_glimmer.tt.attention.packed_cache import packed_kv_update
+
+    torch.manual_seed(37)
+    # Use small sliding_window=128, min_chunk=128 -> ring_pages=4 (256 slots), max_seq_len=512 (wraps 2x!)
+    window = 128
+    max_seq = 512
+    chunk = 128
+    ring_pages = swa_ring_page_count(window, max_seq, min_chunk_tokens=chunk)
+    assert ring_pages == 4, f"Expected ring_pages=4, got {ring_pages}"
+    n_q, n_kv, hd = 16, 2, 128
+    cfg = SimpleNamespace(num_key_value_heads=n_kv, head_dim=hd)
+    k_cache, v_cache = init_kv_cache(mesh_device, cfg, max_seq, ttnn.bfloat16, num_pages=ring_pages)
+    total_pages = max_seq // PAGE_BLOCK_SIZE
+    swa_pt_1d = torch.arange(total_pages, dtype=torch.int32) % ring_pages
+    pt_tt = ttnn.from_torch(swa_pt_1d.reshape(1, -1), device=mesh_device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    dec_pt_tt = ttnn.from_torch(swa_pt_1d.reshape(1, -1).repeat(32, 1), device=mesh_device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    cs_tt = ttnn.from_torch(torch.zeros(1, dtype=torch.int32), device=mesh_device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    q_all = torch.randn(1, n_q, 384, hd, dtype=torch.bfloat16) * 0.5
+    k_all = torch.randn(1, n_kv, 384, hd, dtype=torch.bfloat16) * 0.5
+    v_all = torch.randn(1, n_kv, 384, hd, dtype=torch.bfloat16) * 0.5
+    scale = 1.0 / (hd ** 0.5)
+
+    # Prefill 3 chunks of 128 tokens (0..128, 128..256, 256..384 — chunk 2 wraps physical pages 0..1!)
+    outs = []
+    for c_start in (0, 128, 256):
+        qc = ttnn.from_torch(q_all[:, :, c_start : c_start + chunk], device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        kc = ttnn.from_torch(k_all[:, :, c_start : c_start + chunk], device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        vc = ttnn.from_torch(v_all[:, :, c_start : c_start + chunk], device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        fp = c_start // PAGE_BLOCK_SIZE
+        pc_cnt = chunk // PAGE_BLOCK_SIZE
+        cpt = ttnn.slice(pt_tt, [0, fp], [1, fp + pc_cnt])
+        ttnn.experimental.paged_fill_cache(k_cache, kc, cpt, batch_idx=0)
+        ttnn.experimental.paged_fill_cache(v_cache, vc, cpt, batch_idx=0)
+        ttnn.deallocate(cpt)
+        if c_start == 0:
+            out_tt = ttnn.transformer.scaled_dot_product_attention(
+                qc, kc, vc, is_causal=True, scale=scale, sliding_window_size=window
+            )
+        else:
+            cs_host = ttnn.from_torch(torch.tensor([c_start], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.copy_host_to_device_tensor(cs_host, cs_tt)
+            ttnn.synchronize_device(mesh_device)
+            pcfg = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
+                q_chunk_size=64,
+                k_chunk_size=64,
+                exp_approx_mode=False,
+            )
+            out_tt = ttnn.transformer.chunked_scaled_dot_product_attention(
+                qc,
+                k_cache,
+                v_cache,
+                pt_tt,
+                chunk_start_idx_tensor=cs_tt,
+                scale=scale,
+                sliding_window_size=window,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                program_config=pcfg,
+            )
+        outs.append(ttnn.to_torch(out_tt).float())
+        for t in (qc, kc, vc, out_tt):
+            ttnn.deallocate(t)
+
+    # PyTorch reference for chunk 2 (positions 256..383, wrapped across ring boundary!)
+    k_rep = k_all.repeat_interleave(n_q // n_kv, dim=1).float()
+    v_rep = v_all.repeat_interleave(n_q // n_kv, dim=1).float()
+    q_c2 = q_all[:, :, 256:384].float()
+    scores = torch.matmul(q_c2, k_rep.transpose(-2, -1)) * scale
+    q_pos = torch.arange(256, 384).unsqueeze(1)
+    k_pos = torch.arange(0, 384).unsqueeze(0)
+    mask = (k_pos <= q_pos) & (k_pos > q_pos - window)
+    scores = scores.masked_fill(~mask, -1e9)
+    ref_c2 = torch.matmul(torch.softmax(scores, dim=-1), v_rep)
+    ok_pre, pcc_pre = comp_pcc(ref_c2, outs[2], 0.999)
+    assert ok_pre, f"Ring-buffered chunked SWA prefill PCC={pcc_pre:.6f}"
+
+    # Decode 16 tokens at positions 384..399 (physical page 6 % 4 = 2) using packed_kv_update(..., ring_pages=4)
+    q_dec = torch.randn(1, n_q, 16, hd, dtype=torch.bfloat16) * 0.5
+    k_dec = torch.randn(1, n_kv, 16, hd, dtype=torch.bfloat16) * 0.5
+    v_dec = torch.randn(1, n_kv, 16, hd, dtype=torch.bfloat16) * 0.5
+    pos = torch.zeros(1, 32, dtype=torch.int32)
+    pos[0, :16] = torch.arange(384, 400, dtype=torch.int32)
+    cur_pos = torch.full((32,), -1, dtype=torch.int32)
+    cur_pos[:16] = torch.arange(384, 400, dtype=torch.int32)
+    pos_tt = ttnn.from_torch(pos, device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    cur_tt = ttnn.from_torch(cur_pos, device=mesh_device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    kd_tt = ttnn.from_torch(k_dec, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    vd_tt = ttnn.from_torch(v_dec, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    packed_kv_update(k_cache, v_cache, kd_tt, vd_tt, pos_tt, count=16, ring_pages=ring_pages)
+
+    q_pad = torch.nn.functional.pad(q_dec, (0, 0, 0, 16))  # [1, n_q, 32, hd]
+    qd_tt = ttnn.from_torch(q_pad.permute(0, 2, 1, 3).contiguous(), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    dec_pc = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
+        q_chunk_size=32,
+        k_chunk_size=64,
+        exp_approx_mode=False,
+        max_cores_per_head_batch=16,
+    )
+    dec_out_tt = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+        qd_tt, k_cache, v_cache, dec_pt_tt, cur_pos_tensor=cur_tt, scale=scale, sliding_window_size=window,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG, program_config=dec_pc,
+    )
+    dec_out = ttnn.to_torch(dec_out_tt)[0, :16].permute(1, 0, 2).unsqueeze(0).float()
+
+    k_tot = torch.cat([k_all, k_dec], dim=2).repeat_interleave(n_q // n_kv, dim=1).float()
+    v_tot = torch.cat([v_all, v_dec], dim=2).repeat_interleave(n_q // n_kv, dim=1).float()
+    sd = torch.matmul(q_dec.float(), k_tot.transpose(-2, -1)) * scale
+    qp = torch.arange(384, 400).unsqueeze(1)
+    kp = torch.arange(0, 400).unsqueeze(0)
+    md = (kp <= qp) & (kp > qp - window)
+    ref_dec = torch.matmul(torch.softmax(sd.masked_fill(~md, -1e9), dim=-1), v_tot)
+    ok_dec, pcc_dec = comp_pcc(ref_dec, dec_out, 0.999)
+    assert ok_dec, f"Ring-buffered SWA decode PCC={pcc_dec:.6f}"
+
+    for t in (k_cache, v_cache, pt_tt, dec_pt_tt, cs_tt, pos_tt, cur_tt, kd_tt, vd_tt, qd_tt, dec_out_tt):
+        ttnn.deallocate(t)
+
+
+def test_stream_attention_qkv_gate_and_o_proj(mesh_device):
+    """Verify fused wqkv_gate (6656->8704) and o_proj (4096->6656) streaming + unstreaming."""
+    from muse_glimmer.tt.fast import PRESETS, StreamDecodeMatmul, StreamUnstreamer, stream_weight_torch
+
+    torch.manual_seed(43)
+    for k_dim, n_dim, preset_name in [(6656, 8704, "attn_qkv_gate"), (4096, 6656, "attn_out")]:
+        preset = PRESETS[preset_name]
+        x = torch.randn(1, 1, 16, k_dim, dtype=torch.bfloat16) * 0.5
+        w = torch.randn(k_dim, n_dim, dtype=torch.bfloat16) * 0.1
+        w_stream = stream_weight_torch(w, preset)
+        w_tt = ttnn.from_torch(
+            w_stream, device=mesh_device, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        unstreamer = StreamUnstreamer(mesh_device, w_tt, preset)
+        w_std_tt = unstreamer()
+        w_std = ttnn.to_torch(w_std_tt)[0, 0].float()
+        ref = x[0, 0].float() @ w_std
+
+        x_pad = torch.nn.functional.pad(x, (0, 0, 0, 16))
+        x_tt = ttnn.from_torch(
+            x_pad, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        op = StreamDecodeMatmul(mesh_device, w_tt, preset, math_fidelity=ttnn.MathFidelity.HiFi2, pad_zero=True)
+        out_tt = op(x_tt, rows=16, x_first=True)
+        out = ttnn.to_torch(out_tt)[0, 0, :16].float()
+        ok, pcc = comp_pcc(ref, out, 0.9999)
+        assert ok, f"{preset_name} stream PCC={pcc:.6f}"
+        for t in (w_tt, w_std_tt, x_tt, out_tt):
+            ttnn.deallocate(t)

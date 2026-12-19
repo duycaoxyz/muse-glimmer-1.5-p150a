@@ -9,7 +9,7 @@ import torch
 import ttnn
 
 from .decode import packed_decode_forward
-from .kv_cache import PAGE_BLOCK_SIZE, init_kv_cache
+from .kv_cache import PAGE_BLOCK_SIZE, init_kv_cache, swa_ring_page_count
 from .prefill import prefill_forward
 from .weights import load_attention_weights
 
@@ -39,16 +39,43 @@ class MuseGlimmerAttention:
         create_kv_cache=False,
         kv_cache_dtype=ttnn.bfloat16,
         weight_dtype=ttnn.bfloat8_b,
+        *,
+        stream_decode: bool = False,
+        swa_ring_buffer: bool = True,
     ):
         if device.get_num_devices() != 1:
             raise ValueError("Muse Glimmer attention supports one device only")
         self.device = device
         self.config = config
         self.config.device = device
-        self.weights = load_attention_weights(device, state_dict, weight_dtype, tensor_cache_path)
-        self.kv_cache = init_kv_cache(device, config, max_seq_len, kv_cache_dtype) if create_kv_cache else None
+        qkv_dim = (config.num_attention_heads + 2 * config.num_key_value_heads) * config.head_dim
+        gate_dim = config.num_attention_heads * config.head_dim
+        self.weights = load_attention_weights(
+            device,
+            state_dict,
+            weight_dtype,
+            tensor_cache_path,
+            stream_decode=stream_decode,
+            hidden_size=config.hidden_size,
+            qkv_dim=qkv_dim,
+            gate_dim=gate_dim,
+        )
+        self.ring_pages = (
+            swa_ring_page_count(config.sliding_window, max_seq_len)
+            if (swa_ring_buffer and config.is_sliding)
+            else 0
+        )
+        self.kv_cache = (
+            init_kv_cache(device, config, max_seq_len, kv_cache_dtype, num_pages=self.ring_pages or None)
+            if create_kv_cache
+            else None
+        )
+        total_pages = max_seq_len // PAGE_BLOCK_SIZE
+        page_ids = torch.arange(total_pages, dtype=torch.int32)
+        if self.ring_pages > 0:
+            page_ids = page_ids % self.ring_pages
         self.page_table = ttnn.from_torch(
-            torch.arange(max_seq_len // PAGE_BLOCK_SIZE, dtype=torch.int32).reshape(1, -1),
+            page_ids.reshape(1, -1),
             device=device,
             dtype=ttnn.int32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -68,40 +95,13 @@ class MuseGlimmerAttention:
     def commit_pending_tail(self, count):
         if self.pending_tail is None:
             return
-        if count < 0 or count > int(self.pending_tail[0].shape[2]):
-            raise ValueError("Invalid packed-tail commit length")
-        if count:
-            pieces = []
-            for old, pending in zip(self.prefill_tail or (None, None), self.pending_tail):
-                new_view = ttnn.slice(
-                    pending, [0, 0, 0, 0], [1, self.config.num_key_value_heads, count, self.config.head_dim]
-                )
-                new = ttnn.clone(new_view, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                if old is not None:
-                    combined = ttnn.concat([old, new], dim=2)
-                    ttnn.deallocate(old)
-                    ttnn.deallocate(new)
-                else:
-                    combined = new
-                keep = min(self.config.sliding_window, int(combined.shape[2]))
-                if keep < int(combined.shape[2]):
-                    trimmed_view = ttnn.slice(
-                        combined,
-                        [0, 0, int(combined.shape[2]) - keep, 0],
-                        [1, self.config.num_key_value_heads, int(combined.shape[2]), self.config.head_dim],
-                    )
-                    trimmed = ttnn.clone(trimmed_view, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                    ttnn.deallocate(combined)
-                    combined = trimmed
-                pieces.append(combined)
-            self.prefill_tail = tuple(pieces)
         for tensor in self.pending_tail:
             ttnn.deallocate(tensor)
         self.pending_tail = None
 
     def __call__(self, hidden_states, rope_mats, *, is_decode, kv_cache=None, packed=None):
         cache = kv_cache or self.kv_cache
-        cos, sin = rope_mats
+        cos, sin = rope_mats if rope_mats is not None else (None, None)
         if not is_decode:
             if packed is None:
                 packed = {
@@ -109,6 +109,7 @@ class MuseGlimmerAttention:
                     "chunk_start": 0,
                     "logical_length": int(hidden_states.shape[2]),
                 }
+            pt = packed.get("swa_page_table", packed["page_table"]) if self.ring_pages > 0 else packed["page_table"]
             output, self.prefill_tail = prefill_forward(
                 hidden_states,
                 cos,
@@ -116,15 +117,18 @@ class MuseGlimmerAttention:
                 self.weights,
                 cache,
                 self.config,
-                page_table=packed["page_table"],
+                page_table=pt,
                 chunk_start=packed["chunk_start"],
                 logical_length=packed["logical_length"],
                 previous_tail=self.prefill_tail,
+                chunk_start_tensor=packed.get("chunk_start_tensor"),
+                ring_pages=self.ring_pages,
             )
             return output
         if packed is None:
             raise ValueError("Muse Glimmer decode requires a packed verification block")
         rope_packed = packed.get("rope_packed", {}).get(self.config.layer_type)
+        pt = packed.get("swa_page_table", packed["page_table"]) if self.ring_pages > 0 else packed["page_table"]
         output, self.pending_tail = packed_decode_forward(
             hidden_states,
             cos,
@@ -135,15 +139,16 @@ class MuseGlimmerAttention:
             self.device,
             packed["position_idx"],
             packed["cur_pos"],
-            packed["page_table"],
+            pt,
             packed["page_index"],
             packed["page_offset"],
             packed["p"],
             packed["real_p"],
             rope_packed,
-            packed.get("retain_tail", True),
+            packed.get("retain_tail", False),
+            ring_pages=self.ring_pages,
         )
         return output
 
 
-__all__ = ["MuseGlimmerAttention", "MuseGlimmerAttentionConfig", "PAGE_BLOCK_SIZE"]
+__all__ = ["MuseGlimmerAttention", "MuseGlimmerAttentionConfig", "PAGE_BLOCK_SIZE", "swa_ring_page_count"]

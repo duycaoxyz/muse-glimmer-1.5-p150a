@@ -10,7 +10,7 @@ from .packed_cache import packed_kv_update
 from .operations import (
     apply_output_projection,
     apply_per_head_norm,
-    apply_qkv_projection,
+    apply_qkv_and_gate_projection,
     apply_rope,
     concat_heads,
     split_qkv_heads_prefill,
@@ -40,6 +40,7 @@ def packed_decode_forward(
     real_p,
     rope_packed=None,
     retain_tail=True,
+    ring_pages: int = 0,
 ):
     """Verify a physical packed block while every query shares one paged cache."""
     if kv_cache is None:
@@ -47,30 +48,36 @@ def packed_decode_forward(
     if int(hidden_states.shape[2]) != packed_p:
         raise ValueError("Packed verification metadata does not match its input")
 
-    num_heads = config.num_attention_heads
     num_kv_heads = config.num_key_value_heads
     head_dim = config.head_dim
     l1 = ttnn.L1_MEMORY_CONFIG
 
-    xqkv = apply_qkv_projection(hidden_states, weights, memory_config=l1)
+    xqkv, precomputed_gate = apply_qkv_and_gate_projection(
+        hidden_states,
+        weights,
+        is_decode=True,
+        decode_rows=real_p,
+        qkv_memory_config=l1,
+    )
 
     q, k, v = split_qkv_heads_prefill(xqkv, config, memory_config=l1)
     ttnn.deallocate(xqkv)
     q = apply_per_head_norm(q, None, config.rms_norm_eps, with_scale=False, memory_config=l1)
     k = apply_per_head_norm(k, None, config.rms_norm_eps, with_scale=False, memory_config=l1)
 
-    if rope_packed is None:
-        cos = ttnn.unsqueeze_to_4D(ttnn.embedding(position_idx, cos_cache, layout=ttnn.TILE_LAYOUT))
-        sin = ttnn.unsqueeze_to_4D(ttnn.embedding(position_idx, sin_cache, layout=ttnn.TILE_LAYOUT))
-        owns_rope = True
-    else:
-        cos, sin = rope_packed
-        owns_rope = False
-    q = apply_rope(q, cos, sin, memory_config=l1)
-    k = apply_rope(k, cos, sin, memory_config=l1)
-    if owns_rope:
-        ttnn.deallocate(cos)
-        ttnn.deallocate(sin)
+    if config.has_rope:
+        if rope_packed is None:
+            cos = ttnn.unsqueeze_to_4D(ttnn.embedding(position_idx, cos_cache, layout=ttnn.TILE_LAYOUT))
+            sin = ttnn.unsqueeze_to_4D(ttnn.embedding(position_idx, sin_cache, layout=ttnn.TILE_LAYOUT))
+            owns_rope = True
+        else:
+            cos, sin = rope_packed
+            owns_rope = False
+        q = apply_rope(q, cos, sin, memory_config=l1)
+        k = apply_rope(k, cos, sin, memory_config=l1)
+        if owns_rope:
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
 
     k_cache, v_cache = kv_cache
     write_k = ttnn.slice(
@@ -98,6 +105,7 @@ def packed_decode_forward(
         write_v,
         position_idx,
         count=real_p,
+        ring_pages=ring_pages,
     )
     pending_tail = (write_k, write_v) if config.is_sliding and retain_tail else None
     if pending_tail is None:
@@ -134,4 +142,14 @@ def packed_decode_forward(
     )
     ttnn.deallocate(q)
     output = concat_heads(output, is_decode_mode=True, memory_config=l1)
-    return apply_output_projection(output, weights, hidden_states), pending_tail
+    return (
+        apply_output_projection(
+            output,
+            weights,
+            hidden_states,
+            gate=precomputed_gate,
+            is_decode=True,
+            decode_rows=real_p,
+        ),
+        pending_tail,
+    )

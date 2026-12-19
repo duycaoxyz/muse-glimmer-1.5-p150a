@@ -12,6 +12,7 @@ import queue
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -44,6 +45,7 @@ PREFILL_ALIGNMENT = KV_PAGE_SIZE
 PREFILL_CHUNK_SIZE = 2048
 DFLASH_CACHE_CAPACITY = 2048
 DEFAULT_TRACE_REGION_SIZE = 256_000_000
+DEFAULT_PREFIX_SNAPSHOT_BUDGET_BYTES = 512 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -119,13 +121,16 @@ class Engine:
         dflash_mlp_dtype=ttnn.bfloat8_b,
         use_trace: bool = False,
         trace_mode: str | None = None,
-        kv_cache_dtype=ttnn.bfloat16,
+        kv_cache_dtype="auto",
         lm_head_dtype=ttnn.bfloat8_b,
         lm_head_cpu_rescore: bool = False,
         lm_head_rescore_k: int = 8,
         mlp_bfp8_layers=None,
         mlp_down_bfp8_layers=None,
         stream_decode: bool = True,
+        swa_ring_buffer: bool = True,
+        prefill_chunk_size: int = PREFILL_CHUNK_SIZE,
+        prefix_cache_snapshots: int = 2,
         spec_min_accept: float = 0.0,
         spec_backoff_window: int = 8,
     ):
@@ -133,11 +138,18 @@ class Engine:
             raise ValueError("Muse Glimmer supports exactly one device")
         if max_seq_len % KV_PAGE_SIZE:
             raise ValueError(f"max_seq_len must be divisible by {KV_PAGE_SIZE}")
+        if prefill_chunk_size % PREFILL_ALIGNMENT != 0 or prefill_chunk_size < PREFILL_ALIGNMENT:
+            raise ValueError(f"prefill_chunk_size must be a multiple of {PREFILL_ALIGNMENT}")
         self.mesh_device = mesh_device
         self.model_path = str(model_path)
         self.assistant_path = str(assistant_path) if assistant_path else None
         self.use_dflash = bool(use_dflash)
         self.stream_decode = bool(stream_decode)
+        self.swa_ring_buffer = bool(swa_ring_buffer)
+        self.prefill_chunk_size = int(prefill_chunk_size)
+        self.prefix_cache_snapshots = max(0, int(prefix_cache_snapshots))
+        self._prefix_snapshots: OrderedDict[tuple[int, ...], dict] = OrderedDict()
+        self._prefix_snapshot_bytes = 0
         self.spec_min_accept = float(spec_min_accept)
         self.spec_backoff_window = max(1, int(spec_backoff_window))
         if trace_mode is None:
@@ -162,6 +174,7 @@ class Engine:
             mlp_bfp8_layers=mlp_bfp8_layers,
             mlp_down_bfp8_layers=mlp_down_bfp8_layers,
             stream_decode=self.stream_decode,
+            swa_ring_buffer=self.swa_ring_buffer,
         )
         decode_page_ids = torch.arange(max_seq_len // KV_PAGE_SIZE, dtype=torch.int32).reshape(1, -1)
         self.decode_page_table = self._to_tt(
@@ -169,6 +182,15 @@ class Engine:
             dtype=ttnn.int32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
+        if self.model.swa_ring_pages > 0:
+            swa_decode_page_ids = (decode_page_ids % self.model.swa_ring_pages).to(torch.int32)
+            self.swa_decode_page_table = self._to_tt(
+                swa_decode_page_ids.repeat(PHYSICAL_VERIFY_TOKENS, 1),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+        else:
+            self.swa_decode_page_table = self.decode_page_table
 
         self._verify_hidden = self._to_tt(
             torch.zeros(1, 1, PHYSICAL_VERIFY_TOKENS, self.model.hidden_size, dtype=torch.bfloat16)
@@ -389,6 +411,8 @@ class Engine:
             "page_offset": page_offset,
             "rope_packed": rope_packed,
             "page_table": self.decode_page_table,
+            "swa_page_table": self.swa_decode_page_table,
+            "retain_tail": False,
         }
         return hidden, packed
 
@@ -427,17 +451,11 @@ class Engine:
         if not self.use_dflash:
             ttnn.synchronize_device(self.mesh_device)
             return
-        self._fixed_anchor_length, self._fixed_anchor_start = self.drafter.prepare_fixed_anchor_caches(
-            self.anchor_cache,
-            self.fixed_anchor_caches,
-            max_new_tokens=max_new_tokens,
-        )
-        self._decode_absolute_position = self.anchor_cache.length
-        positions = torch.arange(
-            self._fixed_anchor_start,
-            self._fixed_anchor_start + DFLASH_CACHE_CAPACITY,
-            dtype=torch.int64,
-        ).unsqueeze(0)
+        capacity = DFLASH_CACHE_CAPACITY
+        room = min(max_new_tokens, capacity - self.dflash_config.block_size)
+        retain = max(0, min(self.anchor_cache.cached_length, capacity - self.dflash_config.block_size - room))
+        abs_start = self.anchor_cache.length - retain
+        positions = torch.arange(abs_start, abs_start + capacity, dtype=torch.int64).unsqueeze(0)
         cos, sin = build_rope_cache(positions, self.dflash_config.head_dim, self.dflash_config.rope_theta)
         self._copy_to_device(
             self._draft_fixed_cos, cos.unsqueeze(0).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
@@ -446,6 +464,14 @@ class Engine:
             self._draft_fixed_sin, sin.unsqueeze(0).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
         )
         self._flush_host_copies()
+        self._fixed_anchor_length, self._fixed_anchor_start = self.drafter.prepare_fixed_anchor_caches(
+            self.anchor_cache,
+            self.fixed_anchor_caches,
+            max_new_tokens=max_new_tokens,
+            rope_cos=self._draft_fixed_cos,
+            rope_sin=self._draft_fixed_sin,
+        )
+        self._decode_absolute_position = self.anchor_cache.length
         ttnn.synchronize_device(self.mesh_device)
 
     def _refresh_fixed_draft(self, bonus: int):
@@ -499,8 +525,8 @@ class Engine:
             self._draft_write_idxs,
             cos_q,
             sin_q,
-            self._draft_fixed_cos,
-            self._draft_fixed_sin,
+            None,
+            None,
             mask,
         )
         for tensor in (cos_q, sin_q, mask):
@@ -579,6 +605,7 @@ class Engine:
                 "page_offset": self._decode_absolute_position % KV_PAGE_SIZE,
                 "rope_packed": rope_packed,
                 "page_table": self.decode_page_table,
+                "swa_page_table": self.swa_decode_page_table,
                 "retain_tail": False,
             },
             return_aux_hidden=use_aux,
@@ -621,15 +648,26 @@ class Engine:
             ttnn.deallocate(sin)
 
     def _append_trace_forward(self):
-        # Keep all 32 rows so DFlash2 fc (33280->6656) and kv_proj hit the 1D 11x10
-        # matmul program config; fixed_append_forward slices rows 0..block-1 for KV write.
+        # Keep all 32 rows so DFlash2 fc (33280->6656) and kv_proj hit the streaming/1D
+        # matmul path; fixed_append_forward slices rows 0..block-1 and pre-ropes K into cache.
+        rope_cos, rope_sin = self.model.rope_caches_2d["sliding_attention"]
+        cos_a = ttnn.unsqueeze_to_4D(
+            ttnn.embedding(self._draft_position_idx, rope_cos, layout=ttnn.TILE_LAYOUT)
+        )
+        sin_a = ttnn.unsqueeze_to_4D(
+            ttnn.embedding(self._draft_position_idx, rope_sin, layout=ttnn.TILE_LAYOUT)
+        )
         combined = ttnn.concat(list(self._verify_taps), dim=3)
         self.drafter.fixed_append_forward(
             self.fixed_anchor_caches,
             combined,
             self._anchor_write_idxs,
+            cos_a=cos_a,
+            sin_a=sin_a,
         )
         ttnn.deallocate(combined)
+        ttnn.deallocate(cos_a)
+        ttnn.deallocate(sin_a)
 
     def _capture_decode_traces(self):
         if not self.use_trace:
@@ -748,7 +786,7 @@ class Engine:
             position = len(self.cached_token_ids)
             remaining = len(token_ids) - offset
             if position % PREFILL_ALIGNMENT == 0 and remaining >= PREFILL_ALIGNMENT:
-                chunk_len = min(PREFILL_CHUNK_SIZE, (remaining // PREFILL_ALIGNMENT) * PREFILL_ALIGNMENT)
+                chunk_len = min(self.prefill_chunk_size, (remaining // PREFILL_ALIGNMENT) * PREFILL_ALIGNMENT)
                 processed = token_ids[offset : offset + chunk_len]
                 chunk_ids = torch.tensor(processed, dtype=torch.long).reshape(1, -1)
                 needs_next_token = offset + chunk_len == len(token_ids)
@@ -758,6 +796,7 @@ class Engine:
                     is_decode=False,
                     packed={
                         "page_table": self.model.page_table,
+                        "swa_page_table": self.model.swa_page_table,
                         "chunk_start": position,
                         "logical_length": chunk_len,
                     },
@@ -780,7 +819,7 @@ class Engine:
                 until_aligned = PREFILL_ALIGNMENT - (position % PREFILL_ALIGNMENT)
                 use_wide_pack = (not self.model.stream_decode) and (
                     (position % PREFILL_ALIGNMENT != 0 and remaining >= until_aligned)
-                    or (position >= PREFILL_CHUNK_SIZE and remaining <= PHYSICAL_VERIFY_TOKENS)
+                    or (position >= self.prefill_chunk_size and remaining <= PHYSICAL_VERIFY_TOKENS)
                 )
                 packed_capacity = PHYSICAL_VERIFY_TOKENS if use_wide_pack else packed_block
                 append_len = min(packed_capacity, remaining, until_aligned)
@@ -985,6 +1024,125 @@ class Engine:
             )
         return generated, accepted_counts
 
+    @staticmethod
+    def _common_prefix_len(a: list[int], b: list[int]) -> int:
+        n = min(len(a), len(b))
+        i = 0
+        while i < n and a[i] == b[i]:
+            i += 1
+        return i
+
+    @staticmethod
+    def _snapshot_nbytes(entry: dict) -> int:
+        total = 0
+        kv = entry["kv"]
+        for k, v in kv["global_pages"].values():
+            total += k.numel() * k.element_size() + v.numel() * v.element_size()
+        for _, k, v in kv["swa_pages"].values():
+            total += k.numel() * k.element_size() + v.numel() * v.element_size()
+        df = entry.get("dflash")
+        if df:
+            for pair in df["layers"]:
+                if pair is not None:
+                    total += pair[0].numel() * pair[0].element_size() + pair[1].numel() * pair[1].element_size()
+        return total
+
+    def _maybe_save_prefix_snapshot(self, prompt_tokens: list[int]):
+        if self.prefix_cache_snapshots <= 0:
+            return
+        snap_len = (len(prompt_tokens) // PREFILL_ALIGNMENT) * PREFILL_ALIGNMENT
+        if snap_len < 256:
+            return
+        key = tuple(prompt_tokens[:snap_len])
+        if key in self._prefix_snapshots:
+            self._prefix_snapshots.move_to_end(key)
+            return
+        kv_snap = self.model.snapshot_kv_to_host(snap_len)
+        df_snap = None
+        if self.use_dflash:
+            # Snapshot anchor cache at snap_len if exact; if prompt_tokens had unaligned tail,
+            # clone & rewind to snap_len so restored anchor cache aligns cleanly with snap_len.
+            if self.anchor_cache.length == snap_len:
+                df_snap = self.drafter.snapshot_anchor_cache_to_host(self.anchor_cache)
+            else:
+                tmp = self.drafter.clone_anchor_cache(self.anchor_cache)
+                if self.drafter.rewind_anchor_cache(tmp, snap_len):
+                    df_snap = self.drafter.snapshot_anchor_cache_to_host(tmp)
+                self.drafter.clear_anchor_cache(tmp)
+                if df_snap is None:
+                    return
+        entry = {"tokens": key, "kv": kv_snap, "dflash": df_snap}
+        nbytes = self._snapshot_nbytes(entry)
+        if nbytes > DEFAULT_PREFIX_SNAPSHOT_BUDGET_BYTES:
+            return
+        while (
+            len(self._prefix_snapshots) >= self.prefix_cache_snapshots
+            or self._prefix_snapshot_bytes + nbytes > DEFAULT_PREFIX_SNAPSHOT_BUDGET_BYTES
+        ) and self._prefix_snapshots:
+            _, evicted = self._prefix_snapshots.popitem(last=False)
+            self._prefix_snapshot_bytes -= evicted["nbytes"]
+        entry["nbytes"] = nbytes
+        self._prefix_snapshots[key] = entry
+        self._prefix_snapshot_bytes += nbytes
+
+    def _reuse_or_reset_prefix(self, prompt_tokens: list[int]) -> int:
+        cur_len = len(self.cached_token_ids)
+        lcp = self._common_prefix_len(self.cached_token_ids, prompt_tokens)
+        # Case A: exact full continuation of current device cache
+        if cur_len > 0 and lcp == cur_len:
+            return cur_len
+
+        # Case B: in-DRAM page-aligned LCP rollback (zero host copy!)
+        max_rewind = max(0, len(prompt_tokens) - 1)
+        raw_lcp = min(lcp, max_rewind)
+        # When >=1 full chunk remains to prefill, align rollback to 512 tokens so chunked
+        # SDPA keeps maximum tile sizes (q_chunk=256, k_chunk=512) and avoids cold JIT variants.
+        align = 512 if (len(prompt_tokens) - raw_lcp) >= self.prefill_chunk_size else PREFILL_ALIGNMENT
+        aligned_lcp = (raw_lcp // align) * align
+        swa_window = int(self.model_args.sliding_window or 0)
+        ring_tokens = self.model.swa_ring_pages * KV_PAGE_SIZE
+        in_dram_ok = aligned_lcp > 0 and (
+            ring_tokens == 0 or (cur_len - max(0, aligned_lcp - swa_window)) <= ring_tokens
+        )
+        if in_dram_ok and self.use_dflash:
+            in_dram_ok = aligned_lcp >= self.anchor_cache.start_position
+
+        # Case C: check host-RAM LRU snapshots for a strictly longer page-aligned match
+        best_snap_key = None
+        best_snap_len = aligned_lcp if in_dram_ok else 0
+        for key, entry in self._prefix_snapshots.items():
+            slen = len(key)
+            if slen <= best_snap_len or slen > max_rewind:
+                continue
+            if prompt_tokens[:slen] == list(key):
+                best_snap_len = slen
+                best_snap_key = key
+
+        if best_snap_key is not None:
+            entry = self._prefix_snapshots[best_snap_key]
+            self._prefix_snapshots.move_to_end(best_snap_key)
+            global_already_matches = lcp >= best_snap_len
+            self.model.reset_prefill_state()
+            self.model.restore_kv_from_host(entry["kv"], restore_global=not global_already_matches)
+            if self.use_dflash:
+                self.drafter.clear_anchor_cache(self.anchor_cache)
+                self.anchor_cache = self.drafter.restore_anchor_cache_from_host(entry["dflash"])
+            self.cached_token_ids = list(best_snap_key)
+            self.cached_next_token = None
+            return best_snap_len
+
+        if in_dram_ok:
+            if self.use_dflash and not self.drafter.rewind_anchor_cache(self.anchor_cache, aligned_lcp):
+                self._reset_session_cache()
+                return 0
+            self.model.reset_prefill_state()
+            self.cached_token_ids = self.cached_token_ids[:aligned_lcp]
+            self.cached_next_token = None
+            return aligned_lcp
+
+        self._reset_session_cache()
+        return 0
+
     def generate(
         self,
         prompt: str | list[dict],
@@ -1019,10 +1177,7 @@ class Engine:
             raise ValueError(
                 f"One DFlash2 completion supports at most {DFLASH_CACHE_CAPACITY - self.dflash_config.block_size} tokens"
             )
-        prefix_reused = len(self.cached_token_ids)
-        if prompt_tokens[:prefix_reused] != self.cached_token_ids:
-            self._reset_session_cache()
-            prefix_reused = 0
+        prefix_reused = self._reuse_or_reset_prefix(prompt_tokens)
         suffix = prompt_tokens[prefix_reused:]
         prefill_started = time.perf_counter()
         if suffix:
@@ -1035,6 +1190,7 @@ class Engine:
         prefill_seconds = time.perf_counter() - prefill_started if suffix else 0.0
         if bonus is None:
             raise RuntimeError("Cached prompt is missing its next-token prediction")
+        self._maybe_save_prefix_snapshot(prompt_tokens)
 
         snapshot_started = time.perf_counter()
         target_prompt_state = self.model.clone_prefill_state()
@@ -1307,9 +1463,21 @@ def run_server(args=None):
     parser.add_argument("--max-seq-len", type=int, default=8192)
     parser.add_argument(
         "--kv-cache-dtype",
-        choices=("bf16", "bfp8"),
-        default="bf16",
-        help="Target paged KV cache precision (bfp8 halves KV VRAM & long-context KV bandwidth)",
+        choices=("auto", "hybrid", "bf16", "bfp8"),
+        default="auto",
+        help="Target paged KV precision: auto (BF16 ring <=128K, hybrid BF16 SWA + BFP8 global >128K), hybrid, bf16, or bfp8",
+    )
+    parser.add_argument(
+        "--prefill-chunk-size",
+        type=int,
+        default=PREFILL_CHUNK_SIZE,
+        help="Chunked prefill block size in tokens (multiple of 64; default: 2048)",
+    )
+    parser.add_argument(
+        "--prefix-cache-snapshots",
+        type=int,
+        default=2,
+        help="Host-RAM LRU prefix KV snapshots for branching agent sessions (0=disabled, capped at 512 MB)",
     )
     parser.add_argument(
         "--lm-head-dtype",
@@ -1358,7 +1526,7 @@ def run_server(args=None):
 
     trace_mode = "none" if opts.no_trace else ("all" if opts.use_trace else opts.trace_mode)
     dflash_mlp_dtype = ttnn.bfloat8_b if opts.dflash_mlp_dtype == "bfp8" else ttnn.bfloat4_b
-    kv_cache_dtype = ttnn.bfloat8_b if opts.kv_cache_dtype == "bfp8" else ttnn.bfloat16
+    kv_cache_dtype = opts.kv_cache_dtype
     lm_head_dtype = ttnn.bfloat4_b if opts.lm_head_dtype == "bfp4" else ttnn.bfloat8_b
     mesh_device = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 1),
@@ -1377,6 +1545,8 @@ def run_server(args=None):
         lm_head_dtype=lm_head_dtype,
         lm_head_cpu_rescore=opts.lm_head_cpu_rescore,
         stream_decode=not opts.no_stream_decode,
+        prefill_chunk_size=opts.prefill_chunk_size,
+        prefix_cache_snapshots=opts.prefix_cache_snapshots,
         spec_min_accept=opts.spec_min_accept,
     )
     if opts.prompt is not None:

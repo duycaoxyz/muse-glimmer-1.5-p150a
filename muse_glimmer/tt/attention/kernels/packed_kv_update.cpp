@@ -13,6 +13,7 @@ void kernel_main() {
     constexpr uint32_t num_heads = get_named_compile_time_arg_val("num_heads");
     constexpr uint32_t width_tiles = get_named_compile_time_arg_val("width_tiles");
     constexpr uint32_t is_bfp8 = get_named_compile_time_arg_val("is_bfp8");
+    constexpr uint32_t ring_pages = get_named_compile_time_arg_val("ring_pages");
     constexpr uint32_t tile_width = 32;
     constexpr uint32_t tile_height = 32;
     constexpr uint32_t face_width = 16;
@@ -78,7 +79,11 @@ void kernel_main() {
 
         for (uint32_t source_row = 0; source_row < count; ++source_row) {
             const uint32_t absolute_row = first_page * cache_page_rows + page_offset + source_row;
-            const uint32_t physical_page = absolute_row / cache_page_rows;
+            const uint32_t logical_page = absolute_row / cache_page_rows;
+            uint32_t physical_page = logical_page;
+            if constexpr (ring_pages != 0) {
+                physical_page = logical_page & (ring_pages - 1);
+            }
             const uint32_t row_in_page = absolute_row % cache_page_rows;
             const uint32_t cache_tile =
                 ((physical_page * num_heads + head) * cache_height_tiles + row_in_page / tile_height) *

@@ -6,6 +6,7 @@
 import ttnn
 
 from muse_glimmer.tt.attention import MuseGlimmerAttention, MuseGlimmerAttentionConfig
+from muse_glimmer.tt.fast import FastRMSNormOp
 from muse_glimmer.tt.rms_norm import RMSNorm
 from muse_glimmer.tt.shared_mlp import SharedMLP
 from muse_glimmer.utils.substate import substate
@@ -28,6 +29,7 @@ class MuseGlimmerDecoderLayer:
         mlp_down_dtype=None,
         mlp_down_cache_path=None,
         stream_decode: bool = True,
+        swa_ring_buffer: bool = True,
     ):
         layer_state = substate(state_dict, f"model.language_model.layers.{layer_idx}")
 
@@ -57,6 +59,8 @@ class MuseGlimmerDecoderLayer:
             create_kv_cache,
             kv_cache_dtype,
             attention_dtype,
+            stream_decode=stream_decode,
+            swa_ring_buffer=swa_ring_buffer,
         )
         mlp_cache = f"{mlp_cache_path}/layer_{layer_idx}/mlp" if mlp_cache_path else None
         down_cache = f"{mlp_down_cache_path}/layer_{layer_idx}/mlp" if mlp_down_cache_path else mlp_cache
@@ -71,6 +75,66 @@ class MuseGlimmerDecoderLayer:
             hidden_size=hf_config.hidden_size,
             intermediate_size=hf_config.intermediate_size,
         )
+        self.fast_post_attn_norm_add_pre_mlp = None
+        self.fast_post_mlp_norm_add_next = None
+        if stream_decode and hf_config.hidden_size % 32 == 0:
+            self.fast_post_attn_norm_add_pre_mlp = FastRMSNormOp(
+                device,
+                hf_config.hidden_size,
+                hf_config.post_norm_eps,
+                hf_config.rms_norm_eps,
+                fused=True,
+            )
+            self.fast_post_mlp_norm_add_next = FastRMSNormOp(
+                device,
+                hf_config.hidden_size,
+                hf_config.post_norm_eps,
+                hf_config.rms_norm_eps,
+                fused=True,
+            )
+
+    def forward_fused_decode(
+        self,
+        hidden_states,
+        normalized_in,
+        rope_mats,
+        next_norm_weight,
+        *,
+        kv_cache=None,
+        packed=None,
+    ):
+        """Decode fast path: fuses (post_attn_norm + add + pre_mlp_norm) and (post_mlp_norm + add + next_norm)."""
+        attention = self.self_attn(
+            normalized_in,
+            rope_mats,
+            is_decode=True,
+            kv_cache=kv_cache,
+            packed=packed,
+        )
+        normalized_in.deallocate(True)
+
+        residual_mid, normalized_mlp = self.fast_post_attn_norm_add_pre_mlp(
+            attention,
+            self.post_attention_layernorm.weight,
+            x=hidden_states,
+            w2=self.pre_feedforward_layernorm.weight,
+        )
+        hidden_states.deallocate(True)
+        attention.deallocate(True)
+
+        decode_rows = int(packed["real_p"]) if (packed is not None and "real_p" in packed) else None
+        feed_forward = self.mlp(normalized_mlp, decode_rows=decode_rows)
+        normalized_mlp.deallocate(True)
+
+        hidden_out, next_normalized = self.fast_post_mlp_norm_add_next(
+            feed_forward,
+            self.post_feedforward_layernorm.weight,
+            x=residual_mid,
+            w2=next_norm_weight,
+        )
+        residual_mid.deallocate(True)
+        feed_forward.deallocate(True)
+        return hidden_out, next_normalized
 
     def __call__(self, hidden_states, rope_mats, *, kv_cache=None, is_decode=False, packed=None):
         residual = hidden_states
