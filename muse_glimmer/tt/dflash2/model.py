@@ -25,6 +25,8 @@ from muse_glimmer.tt.attention.operations import (
     split_qkv_heads_prefill,
 )
 
+from muse_glimmer.tt.matmul_config import decode_1d_program_config
+
 from .config import DFlash2Config
 from .selector import HostCandidateSelector
 from .topk import TOPK_PER_CHUNK, device_chunked_topk, merge_chunked_topk, vocab_chunk_ranges
@@ -113,7 +115,12 @@ class DFlash2Drafter:
 
     @staticmethod
     def _linear(x, w, kcfg, memory_config=ttnn.DRAM_MEMORY_CONFIG):
-        return ttnn.linear(x, w, memory_config=memory_config, compute_kernel_config=kcfg)
+        pc = (
+            decode_1d_program_config(w.device(), int(w.shape[-2]), int(w.shape[-1]), in0_block_w=4)
+            if int(x.shape[2]) == ttnn.TILE_SIZE
+            else None
+        )
+        return ttnn.linear(x, w, program_config=pc, memory_config=memory_config, compute_kernel_config=kcfg)
 
     def _head_weight(self):
         if self.target_lm_head is None:
@@ -619,12 +626,7 @@ class DFlash2Drafter:
             attn_in, attn_dyn = weights.attention_conv.prepare(normed)
             ttnn.deallocate(normed)
 
-            qkv = ttnn.linear(
-                attn_in,
-                weights.qkv_proj,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-                compute_kernel_config=self._ck,
-            )
+            qkv = self._linear(attn_in, weights.qkv_proj, self._ck, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(attn_in)
             q_sharded_mem = self._q_sharded_mem(qkv, qkv_dim)
             q, k, v = split_qkv_heads_prefill(qkv, cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
@@ -684,9 +686,7 @@ class DFlash2Drafter:
             sdpa = ttnn.reshape(sdpa, (1, heads, block, head_dim))
             attn_out = concat_heads(sdpa, is_decode_mode=False, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(sdpa)
-            attn_out = ttnn.linear(
-                attn_out, weights.o_proj, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck
-            )
+            attn_out = self._linear(attn_out, weights.o_proj, self._ck, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             attn_out_pad = ttnn.pad(attn_out, [(0, 0), (0, 0), (0, 32 - block), (0, 0)], value=0.0)
             ttnn.deallocate(attn_out)
             attn_conv_out = weights.attention_conv.finish(attn_out_pad, attn_dyn)
@@ -705,13 +705,13 @@ class DFlash2Drafter:
             )
             mlp_in, mlp_dyn = weights.mlp_conv.prepare(mlp_norm)
             ttnn.deallocate(mlp_norm)
-            gate = ttnn.linear(mlp_in, weights.mlp_gate, compute_kernel_config=self._ck_mlp)
-            up = ttnn.linear(mlp_in, weights.mlp_up, compute_kernel_config=self._ck_mlp)
+            gate = self._linear(mlp_in, weights.mlp_gate, self._ck_mlp)
+            up = self._linear(mlp_in, weights.mlp_up, self._ck_mlp)
             ttnn.deallocate(mlp_in)
             intermediate = ttnn.multiply(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
             ttnn.deallocate(gate)
             ttnn.deallocate(up)
-            down = ttnn.linear(intermediate, weights.mlp_down, compute_kernel_config=self._ck_mlp)
+            down = self._linear(intermediate, weights.mlp_down, self._ck_mlp)
             ttnn.deallocate(intermediate)
             down_conv = weights.mlp_conv.finish(down, mlp_dyn)
             ttnn.deallocate(down)
@@ -767,7 +767,7 @@ class DFlash2Drafter:
         q_sharded_mem = None
         for layer, (k_cache, v_cache) in enumerate(caches):
             weights = self.weights.layers[layer]
-            kv = ttnn.linear(anchor_h, weights.kv_proj, compute_kernel_config=self._ck)
+            kv = self._linear(anchor_h, weights.kv_proj, self._ck)
             kv_width = cfg.num_key_value_heads * cfg.head_dim
             k = ttnn.slice(kv, [0, 0, 0, 0], [1, 1, block, kv_width])
             v = ttnn.slice(kv, [0, 0, 0, kv_width], [1, 1, block, 2 * kv_width])

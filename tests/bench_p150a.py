@@ -29,21 +29,25 @@ def main():
     parser.add_argument("--max-seq-len", type=int, default=65536)
     parser.add_argument("--dflash-mlp-dtype", choices=("bfp4", "bfp8"), default="bfp8")
     parser.add_argument("--no-dflash", action="store_true")
+    parser.add_argument("--trace-mode", choices=("all", "verify", "none"), default="all")
+    parser.add_argument("--no-trace", action="store_true")
     parser.add_argument("--use-trace", action="store_true")
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
+    trace_mode = "none" if args.no_trace else ("all" if args.use_trace else args.trace_mode)
     mlp_dtype = ttnn.bfloat8_b if args.dflash_mlp_dtype == "bfp8" else ttnn.bfloat4_b
     t_load0 = time.perf_counter()
     dev = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 1),
-        trace_region_size=256_000_000 if args.use_trace else 0,
+        trace_region_size=256_000_000 if trace_mode != "none" else 0,
     )
     results = {
         "max_seq_len": args.max_seq_len,
         "use_dflash": not args.no_dflash,
         "dflash_mlp_dtype": args.dflash_mlp_dtype,
-        "use_trace": args.use_trace,
+        "trace_mode": trace_mode,
+        "use_trace": trace_mode != "none",
         "runs": [],
     }
     try:
@@ -54,13 +58,13 @@ def main():
             max_seq_len=args.max_seq_len,
             use_dflash=not args.no_dflash,
             dflash_mlp_dtype=mlp_dtype,
-            use_trace=args.use_trace,
+            trace_mode=trace_mode,
         )
         load_s = time.perf_counter() - t_load0
         results["load_seconds"] = round(load_s, 2)
         print(
             f"Engine loaded in {load_s:.2f}s (max_seq_len={args.max_seq_len}, dflash={not args.no_dflash}, "
-            f"mlp={args.dflash_mlp_dtype}, trace={args.use_trace})",
+            f"mlp={args.dflash_mlp_dtype}, trace_mode={trace_mode})",
             flush=True,
         )
 

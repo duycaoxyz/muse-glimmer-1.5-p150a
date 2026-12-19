@@ -63,6 +63,8 @@ class MuseGlimmerModel:
         max_seq_len=2048,
         create_kv_cache=True,
         kv_cache_dtype=ttnn.bfloat16,
+        mlp_bfp8_layers=None,
+        mlp_down_bfp8_layers=None,
     ):
         if device.get_num_devices() != 1:
             raise ValueError("Muse Glimmer supports one device only")
@@ -105,9 +107,15 @@ class MuseGlimmerModel:
         )
 
         layer_count = hf_config.num_hidden_layers
+        full_bfp8_set = set(mlp_bfp8_layers or ())
+        down_bfp8_set = set(mlp_down_bfp8_layers or ()) | full_bfp8_set
         self.layers = []
         for layer_idx in range(layer_count):
             logger.info(f"Loading Muse Glimmer decoder layer {layer_idx + 1}/{layer_count}")
+            layer_mlp_dtype = ttnn.bfloat8_b if layer_idx in full_bfp8_set else mlp_dtype
+            layer_mlp_cache = tensor_cache_path if layer_idx in full_bfp8_set else (mlp_cache_path or tensor_cache_path)
+            layer_down_dtype = ttnn.bfloat8_b if layer_idx in down_bfp8_set else layer_mlp_dtype
+            layer_down_cache = tensor_cache_path if layer_idx in down_bfp8_set else layer_mlp_cache
             self.layers.append(
                 MuseGlimmerDecoderLayer(
                     device,
@@ -115,12 +123,14 @@ class MuseGlimmerModel:
                     state_dict,
                     layer_idx,
                     attention_dtype,
-                    mlp_dtype,
+                    layer_mlp_dtype,
                     tensor_cache_path,
-                    mlp_cache_path or tensor_cache_path,
+                    layer_mlp_cache,
                     max_seq_len,
                     create_kv_cache,
                     kv_cache_dtype,
+                    mlp_down_dtype=layer_down_dtype,
+                    mlp_down_cache_path=layer_down_cache,
                 )
             )
         self.tt_kv_cache = [layer.self_attn.kv_cache for layer in self.layers]
@@ -133,6 +143,13 @@ class MuseGlimmerModel:
             substate(state_dict, norm_key),
             hf_config.rms_norm_eps,
             norm_cache,
+        )
+        self.lm_head_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
         )
         self._aux_tap_layers = ()
 
@@ -233,7 +250,11 @@ class MuseGlimmerModel:
             hidden_states.deallocate(True)
             hidden_states = last
         hidden_states = self.norm.forward(hidden_states)
-        logits = ttnn.linear(hidden_states, self.lm_head_weight)
+        logits = ttnn.linear(
+            hidden_states,
+            self.lm_head_weight,
+            compute_kernel_config=self.lm_head_compute_kernel_config,
+        )
         hidden_states.deallocate(True)
         logits = ttnn.mul(logits, self.output_multiplier)
         if self.final_logit_softcapping > 0:

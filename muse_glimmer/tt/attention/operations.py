@@ -5,9 +5,45 @@
 
 import ttnn
 
+from muse_glimmer.tt.matmul_config import decode_1d_program_config
+
+
+_ATTN_CK_CACHE = {}
+
+
+def _attn_compute_config(device):
+    arch = device.arch()
+    cfg = _ATTN_CK_CACHE.get(arch)
+    if cfg is None:
+        cfg = ttnn.init_device_compute_kernel_config(
+            arch,
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
+        _ATTN_CK_CACHE[arch] = cfg
+    return cfg
+
+
+def _attn_linear(x, weight, *, memory_config=None):
+    dev = weight.device()
+    pc = (
+        decode_1d_program_config(dev, int(weight.shape[-2]), int(weight.shape[-1]))
+        if int(x.shape[2]) == ttnn.TILE_SIZE
+        else None
+    )
+    return ttnn.linear(
+        x,
+        weight,
+        memory_config=memory_config,
+        program_config=pc,
+        compute_kernel_config=_attn_compute_config(dev),
+    )
+
 
 def apply_qkv_projection(hidden_states, weights, memory_config=None):
-    return ttnn.linear(hidden_states, weights.wqkv, memory_config=memory_config)
+    return _attn_linear(hidden_states, weights.wqkv, memory_config=memory_config)
 
 
 def split_qkv_heads_decode(xqkv, config):
@@ -55,10 +91,10 @@ def concat_heads(tensor, is_decode_mode, memory_config=ttnn.DRAM_MEMORY_CONFIG):
 
 
 def apply_output_projection(tensor, weights, normalized_hidden_states):
-    gate = ttnn.linear(normalized_hidden_states, weights.gate_proj)
+    gate = _attn_linear(normalized_hidden_states, weights.gate_proj)
     gated = ttnn.multiply(tensor, gate, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
     tensor.deallocate(True)
     gate.deallocate(True)
-    output = ttnn.linear(gated, weights.o_proj)
+    output = _attn_linear(gated, weights.o_proj)
     gated.deallocate(True)
     return output

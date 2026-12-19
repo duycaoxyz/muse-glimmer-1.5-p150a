@@ -8,6 +8,8 @@ from __future__ import annotations
 import torch
 import ttnn
 
+from muse_glimmer.tt.matmul_config import decode_1d_program_config
+
 
 _EXPAND_CACHE: dict[tuple[int, int, int], ttnn.Tensor] = {}
 _SHIFT_CACHE: dict[tuple[int, int, int], ttnn.Tensor] = {}
@@ -108,6 +110,9 @@ class TtDynamicCausalConv:
             packer_l1_acc=True,
         )
         self.exact_cfg = _exact_config(device)
+        self.proj_pc = decode_1d_program_config(
+            device, int(proj_w.shape[-2]), int(proj_w.shape[-1]), in0_block_w=4
+        )
 
     def _convolve(self, v: ttnn.Tensor, dyn: ttnn.Tensor, stage: int) -> ttnn.Tensor:
         rows = int(v.shape[2])
@@ -136,7 +141,14 @@ class TtDynamicCausalConv:
         """h [1, 1, rows, H] -> (out [1, 1, rows, H], dyn [1, 1, rows, 4*groups])."""
         if h.memory_config().is_sharded():
             h = ttnn.sharded_to_interleaved(h, ttnn.L1_MEMORY_CONFIG)
-        dyn = ttnn.linear(h, self.proj_w, compute_kernel_config=self.proj_cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
+        pc = self.proj_pc if int(h.shape[2]) == ttnn.TILE_SIZE else None
+        dyn = ttnn.linear(
+            h,
+            self.proj_w,
+            program_config=pc,
+            compute_kernel_config=self.proj_cfg,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
         return self._convolve(h, dyn, 0), dyn
 
     def finish(self, x: ttnn.Tensor, dyn: ttnn.Tensor) -> ttnn.Tensor:

@@ -203,10 +203,47 @@ class LazyStateDict(Mapping[str, torch.Tensor]):
             _readers=self._readers,
         )
 
+    def _has_fractional_q4(self, full_key: str) -> bool:
+        if not full_key.endswith(".weight"):
+            return False
+        stem = full_key[: -len(".weight")]
+        return (
+            f"{stem}.weight_packed" in self._full_to_file
+            and f"{stem}.weight_scale" in self._full_to_file
+            and f"{stem}.weight_offset" in self._full_to_file
+        )
+
+    @staticmethod
+    def _dequant_fractional_q4(packed: torch.Tensor, scale: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
+        # packed: uint8 [N, K/2] with low_nibble_even_col; scale/offset: fp16 [N, K/G]
+        n_rows, k_half = packed.shape
+        k_cols = k_half * 2
+        n_groups = scale.shape[-1]
+        group_size = k_cols // n_groups
+        low = (packed & 0x0F).to(torch.float32)
+        high = ((packed >> 4) & 0x0F).to(torch.float32)
+        q = torch.stack((low, high), dim=-1).reshape(n_rows, n_groups, group_size)
+        out = (q + offset.to(torch.float32).unsqueeze(-1)) * scale.to(torch.float32).unsqueeze(-1)
+        return out.reshape(n_rows, k_cols).to(torch.bfloat16)
+
+    def _load_fractional_q4(self, full_key: str) -> torch.Tensor:
+        stem = full_key[: -len(".weight")]
+        packed_key = f"{stem}.weight_packed"
+        scale_key = f"{stem}.weight_scale"
+        offset_key = f"{stem}.weight_offset"
+        packed = self._get_reader(self._full_to_file[packed_key]).get_tensor(packed_key)
+        scale = self._get_reader(self._full_to_file[scale_key]).get_tensor(scale_key)
+        offset = self._get_reader(self._full_to_file[offset_key]).get_tensor(offset_key)
+        tensor = self._dequant_fractional_q4(packed, scale, offset)
+        logger.info(f"Dequantized fractional_q4 {full_key} -> shape {tuple(tensor.shape)} {tensor.dtype}")
+        return tensor
+
     def __getitem__(self, key: str) -> torch.Tensor:
         full_key = self._full_key(key)
         filename = self._full_to_file.get(full_key)
         if filename is None:
+            if self._has_fractional_q4(full_key):
+                return self._load_fractional_q4(full_key)
             raise KeyError(key)
         logger.info(f"Loading HF tensor {full_key} from {filename}")
         tensor = self._get_reader(filename).get_tensor(full_key)
@@ -223,6 +260,15 @@ class LazyStateDict(Mapping[str, torch.Tensor]):
         full_key = self._full_key(key)
         filename = self._full_to_file.get(full_key)
         if filename is None:
+            if self._has_fractional_q4(full_key):
+                stem = full_key[: -len(".weight")]
+                packed_key = f"{stem}.weight_packed"
+                scale_key = f"{stem}.weight_scale"
+                offset_key = f"{stem}.weight_offset"
+                packed = self._get_reader(self._full_to_file[packed_key]).get_tensor_rows(packed_key, row_indices)
+                scale = self._get_reader(self._full_to_file[scale_key]).get_tensor_rows(scale_key, row_indices)
+                offset = self._get_reader(self._full_to_file[offset_key]).get_tensor_rows(offset_key, row_indices)
+                return self._dequant_fractional_q4(packed, scale, offset)
             raise KeyError(key)
         tensor = self._get_reader(filename).get_tensor_rows(full_key, row_indices)
         if tensor.dtype == torch.float32:
@@ -232,7 +278,8 @@ class LazyStateDict(Mapping[str, torch.Tensor]):
     def __contains__(self, key: object) -> bool:
         if not isinstance(key, str):
             return False
-        return self._full_key(key) in self._full_to_file
+        full_key = self._full_key(key)
+        return full_key in self._full_to_file or self._has_fractional_q4(full_key)
 
     def __iter__(self) -> Iterator[str]:
         base = self._base_prefix

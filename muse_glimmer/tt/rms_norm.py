@@ -14,9 +14,9 @@ class RMSNorm:
         self.eps = eps
         self.compute_kernel_config = ttnn.init_device_compute_kernel_config(
             device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_fidelity=ttnn.MathFidelity.HiFi2,
             math_approx_mode=False,
-            fp32_dest_acc_en=True,
+            fp32_dest_acc_en=False,
             packer_l1_acc=False,
         )
         cache_name = f"{tensor_cache_path}.weight" if tensor_cache_path else None

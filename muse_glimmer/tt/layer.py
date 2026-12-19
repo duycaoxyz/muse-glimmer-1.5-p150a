@@ -25,6 +25,8 @@ class MuseGlimmerDecoderLayer:
         max_seq_len,
         create_kv_cache=False,
         kv_cache_dtype=ttnn.bfloat16,
+        mlp_down_dtype=None,
+        mlp_down_cache_path=None,
     ):
         layer_state = substate(state_dict, f"model.language_model.layers.{layer_idx}")
 
@@ -56,7 +58,15 @@ class MuseGlimmerDecoderLayer:
             attention_dtype,
         )
         mlp_cache = f"{mlp_cache_path}/layer_{layer_idx}/mlp" if mlp_cache_path else None
-        self.mlp = SharedMLP(device, substate(layer_state, "mlp"), mlp_dtype, mlp_cache)
+        down_cache = f"{mlp_down_cache_path}/layer_{layer_idx}/mlp" if mlp_down_cache_path else mlp_cache
+        self.mlp = SharedMLP(
+            device,
+            substate(layer_state, "mlp"),
+            mlp_dtype,
+            mlp_cache,
+            down_dtype=mlp_down_dtype,
+            down_cache_path=down_cache,
+        )
 
     def __call__(self, hidden_states, rope_mats, *, kv_cache=None, is_decode=False, packed=None):
         residual = hidden_states

@@ -14,22 +14,22 @@ This package installs directly on top of the PyPI `ttnn==0.84.0` wheel with no `
 
 ## Measured Benchmarks (1x Blackhole p150a, 32 GB)
 
-Measured on one `p150a` (TB5/USB4, firmware `19.17.1.0`, `tt-kmd 2.13.1`, PyPI `ttnn 0.84.0`, `transformers 5.27.1`, greedy decoding, `reasoning_effort="low"`, eager decode default).
+Measured on one `p150a` (TB5/USB4, firmware `19.17.1.0`, `tt-kmd 2.13.1`, PyPI `ttnn 0.84.0`, `transformers 5.27.1`, greedy decoding, `reasoning_effort="low"`, `--trace-mode all`, `1D 11x10` matmul configs, `HiFi2` target RMSNorm).
 
-### Decode Throughput & Speedup
+### Decode Throughput & Speedup (v2)
 
 | Workload | Prompt / Out | Path A: Target-Only (`--no-dflash`) | Path B: DFlash2 `BFP8` MLP (default) | Path B: DFlash2 `BFP4` MLP | Speedup vs Target-Only |
 |---|---:|---:|---:|---:|---:|
-| Short math (`17 * 23`, API) | 155 / 38 | 10.73 tok/s | **48.94 tok/s** (5.33/15 acc) | 35.21 tok/s (128K ctx) | **4.56x** |
-| Structured code (Python LRU) | 168 / 256 | 10.73 tok/s | **20.77 tok/s** (1.67/15 acc) | 19.83 tok/s (1.53/15 acc) | **1.94x** |
-| Technical prose (Blackhole) | 171 / 256 | 10.73 tok/s | **14.46 tok/s** (0.87/15 acc) | 14.24 tok/s (0.82/15 acc) | **1.35x** |
-| Repetitive text (10x sentence) | 159 / 150 | 10.78 tok/s | 68.96 tok/s (8.12/15 acc) | **69.51 tok/s** (8.12/15 acc) | **6.45x** |
-| Long context 16K needle | 15,461 / 86 | n/a | 21.45 tok/s (2.19/15 acc) | **22.50 tok/s** (2.31/15 acc) | ~2.1x |
-| Long context 64K needle | 64,759 / 64 | n/a | 22.54 tok/s (3.79/15 acc) | **25.15 tok/s** (4.15/15 acc) | ~2.3x |
+| Short math (`17 * 23`) | 155 / 35 | 13.62 tok/s | **42.90 tok/s** (3.38/15 acc) | n/a | **3.15x** |
+| Structured code (Python LRU) | 168 / 256 | 13.62 tok/s | **24.65 tok/s** (1.45/15 acc) | 23.77 tok/s (1.34/15 acc) | **1.81x** |
+| Technical prose (Blackhole) | 171 / 256 | 13.62 tok/s | 19.94 tok/s (0.98/15 acc) | **21.04 tok/s** (1.06/15 acc) | **1.54x** |
+| Repetitive text (10x sentence) | 159 / 168 | 13.66 tok/s | **84.16 tok/s** (7.35/15 acc) | 78.09 tok/s (6.64/15 acc) | **6.16x** |
+| Long context 16K needle | 15,461 / 86 | n/a | 25.40 tok/s (2.07/15 acc) | **26.81 tok/s** (2.19/15 acc) | ~2.0x |
+| Long context 64K needle | 64,759 / 64 | n/a | 26.86 tok/s (3.86/15 acc) | **29.29 tok/s** (4.23/15 acc) | ~2.2x |
 
-- **Warm prefill throughput (chunk size 2048):** `2,008.1 tok/s` at 15.5K prompt tokens (`7.70 s`) and `1,769.3 tok/s` at 64.8K prompt tokens (`36.60 s`).
-- **Steady-state per-cycle breakdown (DFlash2 eager):** `18.1 ms` draft + `7.7 ms` host readback & bigram selector + `93.5 ms` 52-layer target verify (16 tokens) + `8.0 ms` anchor KV append = **`127.3 ms` per speculative cycle**.
-- **128K context (`--max-seq-len 131072`):** Both `BFP8` (`32.27 tok/s`, `36.5 s` warm load) and `BFP4` (`35.21 tok/s`, `31.5 s` warm load) fit and run in 32 GB DRAM because only 13 of 52 layers use full attention (`13 KB/token` BF16 KV = `~1.7 GB` at 128K; the other 39 layers use 1,024-token sliding windows).
+- **Warm prefill throughput (chunk size 2048):** `1,996.6 tok/s` at 15.5K prompt tokens and `1,819.7 tok/s` at 64.8K prompt tokens.
+- **Steady-state per-cycle breakdown (DFlash2 traced):** `20.8 ms` draft + `0.72 ms` host readback & bigram selector + `73.8 ms` 52-layer target verify (16 tokens) + `0.22 ms` verify readback + `3.8 ms` anchor KV append = **`99.3 ms` per speculative cycle** (down from `127.3 ms` in v1).
+- **128K context (`--max-seq-len 131072`):** Both `BFP8` and `BFP4` fit and run in 32 GB DRAM because only 13 of 52 layers use full attention (`13 KB/token` BF16 KV = `~1.7 GB` at 128K; the other 39 layers use 1,024-token sliding windows).
 
 ### Parity & Accuracy Verification
 
@@ -56,7 +56,8 @@ Measured on one `p150a` (TB5/USB4, firmware `19.17.1.0`, `tt-kmd 2.13.1`, PyPI `
   - MLPs: `BFP8` (`2.7 GB`, default for higher acceptance) or `BFP4` (`1.8 GB`, via `--dflash-mlp-dtype bfp4`)
   - RMSNorm: `BF16` TILE `[1, 1, 1, H]` with `HiFi4 + fp32_dest_acc_en=True` (required for outlier channels up to `~5e3` without L1 overflow)
   - Candidate selector codebooks (`202048 x 256` x2): kept on host CPU (`HostCandidateSelector`)
-- **Eager decode by default (`--use-trace` opt-in):** On `ttnn 0.84.0` single-chip Blackhole, capturing three simultaneous Metal traces triggers active-trace buffer aliasing (`allocator.cpp:141`) and intermittent device hangs. Eager decode runs within ~6% of traced per-cycle time (`127 ms` vs `120 ms`), eliminates trace capture latency (`~1 s/request`), and frees 256 MB of device DRAM for longer KV caches.
+- **Traced decode by default (`--trace-mode all`, `--no-trace` for eager):** Captures `draft`, `verify`, and `append` Metal traces over pre-allocated fixed DRAM I/O buffers (`99.3 ms/cycle` vs `107.6 ms/cycle` eager). Use `--no-trace` to reclaim the 256 MB trace region.
+- **Automatic `fractional_q4` loading & per-layer `BFP8` MLP promotion:** `LazyStateDict` transparently dequantizes Meta's packed `fractional_q4` checkpoints (`Muse-Glimmer-1.5-30B-INT4` / `INT4-assistant`), and `Engine` supports selective `mlp_bfp8_layers` / `mlp_down_bfp8_layers` overrides.
 
 ## Quickstart
 

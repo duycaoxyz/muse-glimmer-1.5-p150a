@@ -117,6 +117,9 @@ class Engine:
         use_dflash: bool = True,
         dflash_mlp_dtype=ttnn.bfloat8_b,
         use_trace: bool = False,
+        trace_mode: str | None = None,
+        mlp_bfp8_layers=None,
+        mlp_down_bfp8_layers=None,
     ):
         if mesh_device.get_num_devices() != 1:
             raise ValueError("Muse Glimmer supports exactly one device")
@@ -126,7 +129,13 @@ class Engine:
         self.model_path = str(model_path)
         self.assistant_path = str(assistant_path) if assistant_path else None
         self.use_dflash = bool(use_dflash)
-        self.use_trace = bool(use_trace)
+        if trace_mode is None:
+            self.trace_mode = "all" if use_trace else "none"
+        else:
+            if trace_mode not in ("none", "verify", "all"):
+                raise ValueError(f"Unsupported trace_mode={trace_mode!r}; expected 'none', 'verify', or 'all'")
+            self.trace_mode = trace_mode
+        self.use_trace = self.trace_mode != "none"
         self.max_seq_len = max_seq_len
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_path)
         generation_config = GenerationConfig.from_pretrained(self.model_path)
@@ -137,6 +146,8 @@ class Engine:
             mesh_device,
             max_seq_len=max_seq_len,
             model_path=self.model_path,
+            mlp_bfp8_layers=mlp_bfp8_layers,
+            mlp_down_bfp8_layers=mlp_down_bfp8_layers,
         )
         decode_page_ids = torch.arange(max_seq_len // KV_PAGE_SIZE, dtype=torch.int32).reshape(1, -1)
         self.decode_page_table = self._to_tt(
@@ -239,7 +250,7 @@ class Engine:
                 for _ in self.dflash_config.target_layer_ids
             )
 
-        self._decode_trace_ids: tuple[int, ...] = ()
+        self._decode_trace_ids: dict[str, int] = {}
         self._pending_host_tensors: list = []
         self._fixed_anchor_length = 0
         self._fixed_anchor_start = 0
@@ -579,37 +590,44 @@ class Engine:
             self._refresh_verify(empty_verify)
             self._flush_host_copies()
             ttnn.synchronize_device(self.mesh_device)
-            forwards = (self._draft_trace_forward, self._verify_trace_forward, self._append_trace_forward)
+            if self.trace_mode == "verify":
+                forwards = (("verify", self._verify_trace_forward),)
+            else:
+                forwards = (
+                    ("draft", self._draft_trace_forward),
+                    ("verify", self._verify_trace_forward),
+                    ("append", self._append_trace_forward),
+                )
         else:
             empty_verify = torch.zeros(1, dtype=torch.long)
             self._refresh_verify(empty_verify)
             self._flush_host_copies()
             ttnn.synchronize_device(self.mesh_device)
-            forwards = (self._verify_trace_forward,)
+            forwards = (("verify", self._verify_trace_forward),)
 
-        for forward in forwards:
+        for _, forward in forwards:
             forward()
             ttnn.synchronize_device(self.mesh_device)
-        trace_ids = []
-        for forward in forwards:
+        trace_ids: dict[str, int] = {}
+        for name, forward in forwards:
             trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=0)
             try:
                 forward()
             except Exception:
                 ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=0)
                 ttnn.release_trace(self.mesh_device, trace_id)
-                for captured_id in trace_ids:
+                for captured_id in trace_ids.values():
                     ttnn.release_trace(self.mesh_device, captured_id)
                 raise
             ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=0)
-            trace_ids.append(trace_id)
+            trace_ids[name] = trace_id
         ttnn.synchronize_device(self.mesh_device)
-        self._decode_trace_ids = tuple(trace_ids)
+        self._decode_trace_ids = trace_ids
 
     def _release_decode_traces(self):
-        for trace_id in self._decode_trace_ids:
+        for trace_id in self._decode_trace_ids.values():
             ttnn.release_trace(self.mesh_device, trace_id)
-        self._decode_trace_ids = ()
+        self._decode_trace_ids = {}
 
     def _read_ids(self, tensor, count: int) -> list[int]:
         host = ttnn.to_torch(tensor)
@@ -625,8 +643,8 @@ class Engine:
                 layout=ttnn.ROW_MAJOR_LAYOUT,
             )
         self._flush_host_copies()
-        if self.use_trace:
-            ttnn.execute_trace(self.mesh_device, self._decode_trace_ids[2], cq_id=0, blocking=True)
+        if "append" in self._decode_trace_ids:
+            ttnn.execute_trace(self.mesh_device, self._decode_trace_ids["append"], cq_id=0, blocking=True)
         else:
             self._append_trace_forward()
         self._fixed_anchor_length += committed_count
@@ -724,8 +742,8 @@ class Engine:
             verify_ids = torch.tensor([bonus], dtype=torch.long)
             self._refresh_verify(verify_ids)
             self._flush_host_copies()
-            if self.use_trace:
-                ttnn.execute_trace(self.mesh_device, self._decode_trace_ids[0], cq_id=0, blocking=True)
+            if "verify" in self._decode_trace_ids:
+                ttnn.execute_trace(self.mesh_device, self._decode_trace_ids["verify"], cq_id=0, blocking=True)
             else:
                 self._verify_trace_forward()
             target_top1 = self._read_ids(self._verify_ids, 1)
@@ -751,8 +769,8 @@ class Engine:
         eos_ids = self.eos_token_ids
         profile_breakdown = os.getenv("MUSE_DECODE_BREAKDOWN") == "1"
         breakdown = {"draft": 0.0, "select": 0.0, "verify": 0.0, "readback": 0.0, "commit": 0.0}
-        if self.use_trace and len(self._decode_trace_ids) != 3:
-            raise RuntimeError("Traced AR decode requires captured draft, verify, and append traces")
+        if self.use_trace and "verify" not in self._decode_trace_ids:
+            raise RuntimeError("Traced AR decode requires captured verify trace")
 
         def stage_start():
             if not profile_breakdown:
@@ -769,8 +787,8 @@ class Engine:
             draft_started = stage_start()
             self._refresh_fixed_draft(bonus)
             self._flush_host_copies()
-            if self.use_trace:
-                ttnn.execute_trace(self.mesh_device, self._decode_trace_ids[0], cq_id=0, blocking=True)
+            if "draft" in self._decode_trace_ids:
+                ttnn.execute_trace(self.mesh_device, self._decode_trace_ids["draft"], cq_id=0, blocking=True)
                 topk_vals, topk_ids, hidden_proj = (
                     self._draft_topk_vals,
                     self._draft_topk_ids,
@@ -782,7 +800,7 @@ class Engine:
 
             select_started = stage_start()
             drafts = self.drafter.select_draft_tokens(topk_vals, topk_ids, hidden_proj, bonus)
-            if not self.use_trace:
+            if "draft" not in self._decode_trace_ids:
                 ttnn.deallocate(topk_vals)
                 ttnn.deallocate(topk_ids)
                 ttnn.deallocate(hidden_proj)
@@ -792,8 +810,8 @@ class Engine:
             verify_ids = torch.tensor([bonus] + drafts, dtype=torch.long)
             self._refresh_verify(verify_ids)
             self._flush_host_copies()
-            if self.use_trace:
-                ttnn.execute_trace(self.mesh_device, self._decode_trace_ids[1], cq_id=0, blocking=True)
+            if "verify" in self._decode_trace_ids:
+                ttnn.execute_trace(self.mesh_device, self._decode_trace_ids["verify"], cq_id=0, blocking=True)
             else:
                 self._verify_trace_forward()
             stage_end("verify", verify_started)
@@ -1170,9 +1188,20 @@ def run_server(args=None):
     )
     parser.add_argument("--max-seq-len", type=int, default=8192)
     parser.add_argument(
+        "--trace-mode",
+        choices=("all", "verify", "none"),
+        default="all",
+        help="TTNN Metal decode trace capture mode (default: all)",
+    )
+    parser.add_argument(
+        "--no-trace",
+        action="store_true",
+        help="Disable TTNN Metal decode trace capture (alias for --trace-mode none)",
+    )
+    parser.add_argument(
         "--use-trace",
         action="store_true",
-        help="Experimental: capture TTNN Metal decode traces (default eager avoids Blackhole multi-trace aliasing)",
+        help="Enable TTNN Metal decode trace capture (alias for --trace-mode all)",
     )
     parser.add_argument("--trace-region-size", type=int, default=DEFAULT_TRACE_REGION_SIZE)
     parser.add_argument("--prompt")
@@ -1181,10 +1210,11 @@ def run_server(args=None):
     parser.add_argument("--port", type=int, default=8000)
     opts = parser.parse_args(args)
 
+    trace_mode = "none" if opts.no_trace else ("all" if opts.use_trace else opts.trace_mode)
     dflash_mlp_dtype = ttnn.bfloat8_b if opts.dflash_mlp_dtype == "bfp8" else ttnn.bfloat4_b
     mesh_device = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 1),
-        trace_region_size=opts.trace_region_size if opts.use_trace else 0,
+        trace_region_size=opts.trace_region_size if trace_mode != "none" else 0,
     )
     engine = Engine(
         mesh_device,
@@ -1194,7 +1224,7 @@ def run_server(args=None):
         assistant_cache_path=opts.assistant_cache_path,
         use_dflash=not opts.no_dflash,
         dflash_mlp_dtype=dflash_mlp_dtype,
-        use_trace=opts.use_trace,
+        trace_mode=trace_mode,
     )
     if opts.prompt is not None:
         try:
