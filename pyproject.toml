@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muse-glimmer-p150a"
+version = "0.1.0"
+description = "Single-chip Tenstorrent Blackhole p150a inference for Meta Muse-Glimmer-1.5-30B with DFlash2 speculative decoding"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "ttnn>=0.84.0",
+    "torch>=2.2.0",
+    "transformers>=4.50.0",
+    "safetensors>=0.4.0",
+    "fastapi>=0.110.0",
+    "httpx>=0.27.0",
+    "uvicorn>=0.29.0",
+    "loguru>=0.6.0",
+    "numpy<2,>=1.24.4",
+]
+
+[project.scripts]
+muse-glimmer-server = "muse_glimmer.server.server:run_server"
+
+[tool.setuptools.packages.find]
+include = ["muse_glimmer*"]
+
+[tool.setuptools.package-data]
+"muse_glimmer.tt.attention" = ["kernels/*.cpp"]

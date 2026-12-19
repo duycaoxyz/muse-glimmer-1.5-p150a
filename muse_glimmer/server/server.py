@@ -1,0 +1,1226 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Batch-1, single-device Muse-Glimmer-1.5-30B server with native DFlash2 decoding."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import torch
+from pydantic import BaseModel
+
+import ttnn
+from muse_glimmer.server.protocol import (
+    IncrementalMuseResponse,
+    normalize_messages,
+    parse_tokenizer_response,
+    validate_reasoning_strength,
+)
+from muse_glimmer.tt.common import DEFAULT_MODEL_PATH, create_tt_model
+from muse_glimmer.tt.dflash2 import DFlash2Config, DFlash2Drafter
+from muse_glimmer.tt.dflash2.rope import build_rope_cache
+from transformers import AutoTokenizer, GenerationConfig
+
+
+DEFAULT_ASSISTANT_PATH = os.getenv(
+    "MUSE_ASSISTANT_DIR",
+    "./weights/Muse-Glimmer-1.5-30B-assistant",
+)
+MODEL_NAME = "meta-models/Muse-Glimmer-1.5-30B"
+PHYSICAL_VERIFY_TOKENS = 32
+KV_PAGE_SIZE = 64
+PREFILL_ALIGNMENT = KV_PAGE_SIZE
+PREFILL_CHUNK_SIZE = 2048
+DFLASH_CACHE_CAPACITY = 2048
+DEFAULT_TRACE_REGION_SIZE = 256_000_000
+
+
+@dataclass(frozen=True)
+class GenerationResult:
+    text: str
+    token_ids: list[int]
+    accepted_drafts: list[int]
+    elapsed_seconds: float
+    reasoning_content: str | None = None
+    tool_calls: list[dict] | None = None
+    recipient: str | None = None
+    finish_reason: str = "stop"
+    prompt_tokens: int = 0
+    cached_prompt_tokens: int = 0
+    prefilled_prompt_tokens: int = 0
+    chunked_prefill_tokens: int = 0
+    packed_prefill_tokens: int = 0
+    tokenization_seconds: float = 0.0
+    prefill_seconds: float = 0.0
+    cache_snapshot_seconds: float = 0.0
+    decode_seconds: float = 0.0
+
+    @property
+    def tokens_per_second(self) -> float:
+        return len(self.token_ids) / self.elapsed_seconds if self.elapsed_seconds else 0.0
+
+    @property
+    def prefill_tokens_per_second(self) -> float:
+        return self.prefilled_prompt_tokens / self.prefill_seconds if self.prefill_seconds else 0.0
+
+    @property
+    def decode_tokens_per_second(self) -> float:
+        return self.ar_decode_tokens / self.decode_seconds if self.decode_seconds else 0.0
+
+    @property
+    def ar_decode_tokens(self) -> int:
+        return max(0, len(self.token_ids) - 1)
+
+    @property
+    def ar_decode_tokens_per_second(self) -> float:
+        return self.decode_tokens_per_second
+
+
+class ChatRequest(BaseModel):
+    model: str | None = None
+    messages: list[dict]
+    max_tokens: int = 256
+    tools: list[dict] | None = None
+    tool_choice: str | dict | None = None
+    reasoning_effort: str | None = None
+    reasoning_strength: str | None = None
+    tool_namespace_descriptions: dict[str, str] | None = None
+    current_date: str | None = None
+    cutoff_date: str | None = None
+    knowledge_cutoff: str | None = None
+    stream: bool = False
+    stream_options: dict | None = None
+    chat_template_kwargs: dict | None = None
+
+
+class Engine:
+    """Single-device p150a engine: greedy decoding, target-only or DFlash2 speculative."""
+
+    def __init__(
+        self,
+        mesh_device,
+        model_path: str = DEFAULT_MODEL_PATH,
+        assistant_path: str | None = DEFAULT_ASSISTANT_PATH,
+        max_seq_len: int = 8192,
+        assistant_cache_path: str | None = None,
+        *,
+        use_dflash: bool = True,
+        dflash_mlp_dtype=ttnn.bfloat8_b,
+        use_trace: bool = False,
+    ):
+        if mesh_device.get_num_devices() != 1:
+            raise ValueError("Muse Glimmer supports exactly one device")
+        if max_seq_len % KV_PAGE_SIZE:
+            raise ValueError(f"max_seq_len must be divisible by {KV_PAGE_SIZE}")
+        self.mesh_device = mesh_device
+        self.model_path = str(model_path)
+        self.assistant_path = str(assistant_path) if assistant_path else None
+        self.use_dflash = bool(use_dflash)
+        self.use_trace = bool(use_trace)
+        self.max_seq_len = max_seq_len
+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_path)
+        generation_config = GenerationConfig.from_pretrained(self.model_path)
+        eos = generation_config.eos_token_id
+        self.eos_token_ids = {int(eos)} if isinstance(eos, int) else {int(token) for token in (eos or [])}
+
+        self.model_args, self.model, _, _ = create_tt_model(
+            mesh_device,
+            max_seq_len=max_seq_len,
+            model_path=self.model_path,
+        )
+        decode_page_ids = torch.arange(max_seq_len // KV_PAGE_SIZE, dtype=torch.int32).reshape(1, -1)
+        self.decode_page_table = self._to_tt(
+            decode_page_ids.repeat(PHYSICAL_VERIFY_TOKENS, 1),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+
+        self._verify_hidden = self._to_tt(
+            torch.zeros(1, 1, PHYSICAL_VERIFY_TOKENS, self.model.hidden_size, dtype=torch.bfloat16)
+        )
+        self._verify_position_idx = self._to_tt(
+            torch.zeros(1, PHYSICAL_VERIFY_TOKENS, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        self._verify_cur_pos = self._to_tt(
+            torch.zeros(PHYSICAL_VERIFY_TOKENS, dtype=torch.int32),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        self._verify_ids = self._to_tt(
+            torch.zeros(1, 1, PHYSICAL_VERIFY_TOKENS, 1, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+
+        self.dflash_config: DFlash2Config | None = None
+        self.drafter: DFlash2Drafter | None = None
+        self.anchor_cache = None
+        self.fixed_anchor_caches = None
+        self._verify_taps = ()
+        self._draft_topk_vals = None
+        self._draft_topk_ids = None
+        self._draft_hidden_proj = None
+
+        if self.use_dflash:
+            if not self.assistant_path:
+                raise ValueError("assistant_path is required when use_dflash=True")
+            self.dflash_config = DFlash2Config.from_hf_path(self.assistant_path, target_args=self.model_args)
+            if self.dflash_config.block_size != 16:
+                raise ValueError(f"Expected native DFlash2 block_size=16, got {self.dflash_config.block_size}")
+            self.model.configure_aux_taps(self.dflash_config.target_layer_ids)
+            dtype_tag = "bfp8" if dflash_mlp_dtype == ttnn.bfloat8_b else "bfp4"
+            cache_dir = (
+                Path(assistant_cache_path)
+                if assistant_cache_path
+                else (Path(self.assistant_path) / f"tensor_cache_muse_glimmer_15_dflash2_attn_bfp8_mlp_{dtype_tag}")
+            )
+            self.drafter = DFlash2Drafter(
+                mesh_device=mesh_device,
+                config=self.dflash_config,
+                cache_dir=str(cache_dir),
+                attention_dtype=ttnn.bfloat8_b,
+                mlp_dtype=dflash_mlp_dtype,
+                fc_dtype=ttnn.bfloat8_b,
+                safetensors_dir=self.assistant_path,
+                target_lm_head=self.model.lm_head_weight,
+            )
+            self.anchor_cache = self.drafter.init_anchor_cache()
+            self.fixed_anchor_caches = self.drafter.alloc_fixed_anchor_caches(DFLASH_CACHE_CAPACITY)
+            # Explicitly 32 rows for DFlash2 grouped dynamic causal conv tile.
+            self._draft_noise = self._to_tt(
+                torch.zeros(1, 1, PHYSICAL_VERIFY_TOKENS, self.dflash_config.hidden_size, dtype=torch.bfloat16)
+            )
+            self._draft_position_idx = self._to_tt(
+                torch.zeros(1, self.dflash_config.block_size, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+            self._draft_valid_len = self._to_tt(
+                torch.zeros(1, 1, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            self._draft_write_idxs = tuple(
+                self._to_tt(torch.full((1,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+                for _ in range(self.dflash_config.block_size)
+            )
+            self._anchor_write_idxs = tuple(
+                self._to_tt(torch.full((1,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+                for _ in range(self.dflash_config.block_size)
+            )
+            mask_columns = torch.arange(DFLASH_CACHE_CAPACITY).unsqueeze(0)
+            mask_lengths = torch.arange(DFLASH_CACHE_CAPACITY + 1).unsqueeze(1)
+            self._draft_mask_table = self._to_tt(
+                torch.where(mask_columns < mask_lengths, 0.0, -1e9).to(torch.bfloat16)
+            )
+            self._draft_fixed_cos = self._to_tt(
+                torch.zeros(1, 1, DFLASH_CACHE_CAPACITY, self.dflash_config.head_dim, dtype=torch.bfloat16)
+            )
+            self._draft_fixed_sin = self._to_tt(
+                torch.zeros(1, 1, DFLASH_CACHE_CAPACITY, self.dflash_config.head_dim, dtype=torch.bfloat16)
+            )
+            self._draft_hidden_proj = self._to_tt(
+                torch.zeros(1, 1, PHYSICAL_VERIFY_TOKENS, self.dflash_config.selector_rank, dtype=torch.bfloat16)
+            )
+            self._verify_taps = tuple(
+                self._to_tt(
+                    torch.zeros(1, 1, PHYSICAL_VERIFY_TOKENS, self.model.hidden_size, dtype=torch.bfloat16)
+                )
+                for _ in self.dflash_config.target_layer_ids
+            )
+
+        self._decode_trace_ids: tuple[int, ...] = ()
+        self._pending_host_tensors: list = []
+        self._fixed_anchor_length = 0
+        self._fixed_anchor_start = 0
+        self._decode_absolute_position = 0
+        self.cached_token_ids: list[int] = []
+        self.cached_next_token: int | None = None
+
+    def _to_tt(self, tensor, *, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
+        return ttnn.from_torch(tensor, device=self.mesh_device, dtype=dtype, layout=layout)
+
+    def _copy_to_device(self, destination, tensor, *, dtype, layout):
+        host = ttnn.from_torch(tensor, dtype=dtype, layout=layout)
+        ttnn.copy_host_to_device_tensor(host, destination)
+        self._pending_host_tensors.append(host)
+
+    def _flush_host_copies(self):
+        if self._pending_host_tensors:
+            ttnn.synchronize_device(self.mesh_device)
+            self._pending_host_tensors.clear()
+
+    def _reset_session_cache(self):
+        self.model.reset_prefill_state()
+        if self.use_dflash and self.drafter is not None:
+            self.drafter.clear_anchor_cache(self.anchor_cache)
+            self.anchor_cache = self.drafter.init_anchor_cache()
+        self.cached_token_ids.clear()
+        self.cached_next_token = None
+
+    def _tokenize(
+        self,
+        prompt: str | list[dict],
+        *,
+        tools: list[dict] | None = None,
+        reasoning_strength: str = "low",
+        tool_namespace_descriptions: dict[str, str] | None = None,
+        current_date: str | None = None,
+        knowledge_cutoff: str | None = None,
+    ) -> torch.Tensor:
+        messages = prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
+        messages = normalize_messages(messages)
+        effort = validate_reasoning_strength(reasoning_strength)
+        kwargs = {
+            "tokenize": True,
+            "add_generation_prompt": True,
+            "return_tensors": "pt",
+            "return_dict": False,
+            "tools": tools,
+            "reasoning_effort": effort,
+            "reasoning_strength": effort,
+            "tool_namespace_descriptions": tool_namespace_descriptions or {},
+            "current_date": current_date,
+        }
+        if knowledge_cutoff is not None:
+            kwargs["cutoff_date"] = knowledge_cutoff
+            kwargs["knowledge_cutoff"] = knowledge_cutoff
+        out = self.tokenizer.apply_chat_template(messages, **kwargs)
+        # transformers >=5.20 may return a BatchEncoding even with return_dict=False
+        if hasattr(out, "input_ids"):
+            return out["input_ids"]
+        return out
+
+    def _normalized_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
+        embeddings = self.model.raw_token_embeddings(token_ids).float()
+        embeddings *= torch.rsqrt(embeddings.square().mean(dim=-1, keepdim=True) + self.model.embed_norm_eps)
+        return embeddings.to(torch.bfloat16)
+
+    def _packed_verify_inputs(self, token_ids: torch.Tensor, current_position: int):
+        real_p = int(token_ids.numel())
+        physical_p = PHYSICAL_VERIFY_TOKENS
+        if real_p > physical_p:
+            raise ValueError(f"Packed verify supports at most {physical_p} tokens")
+
+        embeddings = self._normalized_embeddings(token_ids.reshape(1, real_p))
+        embeddings = torch.nn.functional.pad(embeddings, (0, 0, 0, physical_p - real_p))
+        hidden = self._to_tt(embeddings.unsqueeze(0))
+
+        positions = torch.zeros(1, physical_p, dtype=torch.int32)
+        positions[0, :real_p] = torch.arange(current_position, current_position + real_p, dtype=torch.int32)
+        position_idx = self._to_tt(positions, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        cur_positions = torch.full((physical_p,), -1, dtype=torch.int32)
+        cur_positions[:real_p] = torch.arange(current_position, current_position + real_p, dtype=torch.int32)
+        cur_pos = self._to_tt(cur_positions, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        page_index = current_position // KV_PAGE_SIZE
+        page_offset = current_position % KV_PAGE_SIZE
+
+        rope_packed = {}
+        for layer_type, (cos_cache, sin_cache) in self.model.rope_caches_2d.items():
+            cos = ttnn.unsqueeze_to_4D(ttnn.embedding(position_idx, cos_cache, layout=ttnn.TILE_LAYOUT))
+            sin = ttnn.unsqueeze_to_4D(ttnn.embedding(position_idx, sin_cache, layout=ttnn.TILE_LAYOUT))
+            rope_packed[layer_type] = (cos, sin)
+
+        packed = {
+            "p": physical_p,
+            "real_p": real_p,
+            "position_idx": position_idx,
+            "cur_pos": cur_pos,
+            "page_index": page_index,
+            "page_offset": page_offset,
+            "rope_packed": rope_packed,
+            "page_table": self.decode_page_table,
+        }
+        return hidden, packed
+
+    @staticmethod
+    def _slice_and_concat_taps(taps, count: int):
+        sliced = [ttnn.slice(tap, [0, 0, 0, 0], [1, 1, count, int(tap.shape[-1])]) for tap in taps]
+        combined = ttnn.concat(sliced, dim=3)
+        for tensor in taps + sliced:
+            ttnn.deallocate(tensor)
+        return combined
+
+    @staticmethod
+    def _top1_ids(logits_tt) -> torch.Tensor:
+        logits_rm = ttnn.untilize(logits_tt, use_multicore=True)
+        ttnn.deallocate(logits_tt)
+        token_ids = ttnn.argmax(logits_rm, dim=-1, keepdim=True)
+        ttnn.deallocate(logits_rm)
+        token_ids_torch = ttnn.to_torch(token_ids)
+        ttnn.deallocate(token_ids)
+        return token_ids_torch[0, 0, :, 0].to(torch.int64)
+
+    @classmethod
+    def _top1_at(cls, logits_tt, row: int) -> int:
+        return int(cls._top1_ids(logits_tt)[row])
+
+    @staticmethod
+    def _release_packed_inputs(packed):
+        for name in ("position_idx", "cur_pos"):
+            ttnn.deallocate(packed[name])
+        for cos, sin in packed["rope_packed"].values():
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
+
+    def _prepare_fixed_decode(self, max_new_tokens: int):
+        self._decode_absolute_position = len(self.cached_token_ids)
+        if not self.use_dflash:
+            ttnn.synchronize_device(self.mesh_device)
+            return
+        self._fixed_anchor_length, self._fixed_anchor_start = self.drafter.prepare_fixed_anchor_caches(
+            self.anchor_cache,
+            self.fixed_anchor_caches,
+            max_new_tokens=max_new_tokens,
+        )
+        self._decode_absolute_position = self.anchor_cache.length
+        positions = torch.arange(
+            self._fixed_anchor_start,
+            self._fixed_anchor_start + DFLASH_CACHE_CAPACITY,
+            dtype=torch.int64,
+        ).unsqueeze(0)
+        cos, sin = build_rope_cache(positions, self.dflash_config.head_dim, self.dflash_config.rope_theta)
+        self._copy_to_device(
+            self._draft_fixed_cos, cos.unsqueeze(0).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+        )
+        self._copy_to_device(
+            self._draft_fixed_sin, sin.unsqueeze(0).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+        )
+        self._flush_host_copies()
+        ttnn.synchronize_device(self.mesh_device)
+
+    def _refresh_fixed_draft(self, bonus: int):
+        block = self.dflash_config.block_size
+        noise_ids = torch.tensor(
+            [[bonus] + [self.dflash_config.mask_token_id] * (block - 1)],
+            dtype=torch.long,
+        )
+        noise = self.model.raw_token_embeddings(noise_ids)  # [1, 16, H]
+        noise = torch.nn.functional.pad(noise, (0, 0, 0, PHYSICAL_VERIFY_TOKENS - block))  # [1, 32, H]
+        self._copy_to_device(self._draft_noise, noise.unsqueeze(0), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        positions = torch.arange(
+            self._decode_absolute_position,
+            self._decode_absolute_position + block,
+            dtype=torch.int32,
+        ).reshape(1, -1)
+        self._copy_to_device(
+            self._draft_position_idx, positions, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+        )
+        self._copy_to_device(
+            self._draft_valid_len,
+            torch.tensor([[self._fixed_anchor_length + block]], dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        for position, destination in enumerate(self._draft_write_idxs):
+            self._copy_to_device(
+                destination,
+                torch.tensor([self._fixed_anchor_length + position], dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+
+    def _fixed_draft_forward(self):
+        rope_cos, rope_sin = self.model.rope_caches_2d["sliding_attention"]
+        cos_q = ttnn.unsqueeze_to_4D(
+            ttnn.embedding(self._draft_position_idx, rope_cos, layout=ttnn.TILE_LAYOUT)
+        )
+        sin_q = ttnn.unsqueeze_to_4D(
+            ttnn.embedding(self._draft_position_idx, rope_sin, layout=ttnn.TILE_LAYOUT)
+        )
+        mask = ttnn.embedding(self._draft_valid_len, self._draft_mask_table, layout=ttnn.TILE_LAYOUT)
+        mask = ttnn.reshape(mask, (1, 1, 1, DFLASH_CACHE_CAPACITY))
+        mask = ttnn.repeat(
+            mask,
+            [1, 1, self.dflash_config.num_attention_heads * self.dflash_config.block_size, 1],
+        )
+        topk_vals, topk_ids, hidden_proj = self.drafter.fixed_propose_forward(
+            self._draft_noise,
+            self.fixed_anchor_caches,
+            self._draft_write_idxs,
+            cos_q,
+            sin_q,
+            self._draft_fixed_cos,
+            self._draft_fixed_sin,
+            mask,
+        )
+        for tensor in (cos_q, sin_q, mask):
+            ttnn.deallocate(tensor)
+        return topk_vals, topk_ids, hidden_proj
+
+    def _draft_trace_forward(self):
+        """DFlash2 proposal + chunked top-k + selector hidden_proj, entirely on device."""
+        topk_vals, topk_ids, hidden_proj = self._fixed_draft_forward()
+        if self._draft_topk_vals is None:
+            self._draft_topk_vals = ttnn.clone(topk_vals, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            self._draft_topk_ids = ttnn.clone(topk_ids, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.copy(topk_vals, self._draft_topk_vals)
+        ttnn.copy(topk_ids, self._draft_topk_ids)
+        ttnn.copy(hidden_proj, self._draft_hidden_proj)
+        ttnn.deallocate(topk_vals)
+        ttnn.deallocate(topk_ids)
+        ttnn.deallocate(hidden_proj)
+
+    def _refresh_verify(self, token_ids: torch.Tensor):
+        real_p = self.dflash_config.block_size if self.use_dflash else 1
+        if int(token_ids.numel()) != real_p:
+            raise ValueError(f"Traced verify requires exactly {real_p} input tokens")
+        embeddings = self._normalized_embeddings(token_ids.reshape(1, real_p))
+        embeddings = torch.nn.functional.pad(embeddings, (0, 0, 0, PHYSICAL_VERIFY_TOKENS - real_p))
+        self._copy_to_device(
+            self._verify_hidden,
+            embeddings.unsqueeze(0),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        positions = torch.zeros(1, PHYSICAL_VERIFY_TOKENS, dtype=torch.int32)
+        positions[0, :real_p] = torch.arange(
+            self._decode_absolute_position,
+            self._decode_absolute_position + real_p,
+            dtype=torch.int32,
+        )
+        self._copy_to_device(
+            self._verify_position_idx,
+            positions,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        cur_pos = torch.full((PHYSICAL_VERIFY_TOKENS,), -1, dtype=torch.int32)
+        cur_pos[:real_p] = positions[0, :real_p]
+        self._copy_to_device(
+            self._verify_cur_pos,
+            cur_pos,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+
+    def _verify_trace_forward(self):
+        real_p = self.dflash_config.block_size if self.use_dflash else 1
+        rope_packed = {}
+        for layer_type, (cos_cache, sin_cache) in self.model.rope_caches_2d.items():
+            cos = ttnn.unsqueeze_to_4D(
+                ttnn.embedding(self._verify_position_idx, cos_cache, layout=ttnn.TILE_LAYOUT)
+            )
+            sin = ttnn.unsqueeze_to_4D(
+                ttnn.embedding(self._verify_position_idx, sin_cache, layout=ttnn.TILE_LAYOUT)
+            )
+            rope_packed[layer_type] = (cos, sin)
+        hidden = ttnn.clone(self._verify_hidden, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = self.model(
+            hidden,
+            is_decode=True,
+            packed={
+                "p": PHYSICAL_VERIFY_TOKENS,
+                "real_p": real_p,
+                "position_idx": self._verify_position_idx,
+                "cur_pos": self._verify_cur_pos,
+                "page_index": self._decode_absolute_position // KV_PAGE_SIZE,
+                "page_offset": self._decode_absolute_position % KV_PAGE_SIZE,
+                "rope_packed": rope_packed,
+                "page_table": self.decode_page_table,
+                "retain_tail": False,
+            },
+            return_aux_hidden=self.use_dflash,
+        )
+        if self.use_dflash:
+            logits, _, taps = out
+        else:
+            logits = out
+            taps = ()
+        logits_rm = ttnn.untilize(logits, use_multicore=True)
+        ttnn.deallocate(logits)
+        ids = ttnn.argmax(logits_rm, dim=-1, keepdim=True)
+        ttnn.deallocate(logits_rm)
+        ttnn.assign(ids, self._verify_ids)
+        ttnn.deallocate(ids)
+        for tap, destination in zip(taps, self._verify_taps):
+            ttnn.assign(tap, destination)
+            ttnn.deallocate(tap)
+        for cos, sin in rope_packed.values():
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
+
+    def _append_trace_forward(self):
+        count = self.dflash_config.block_size
+        sliced = [
+            ttnn.slice(tap, [0, 0, 0, 0], [1, 1, count, self.model.hidden_size])
+            for tap in self._verify_taps
+        ]
+        combined = ttnn.concat(sliced, dim=3)
+        self.drafter.fixed_append_forward(self.fixed_anchor_caches, combined, self._anchor_write_idxs)
+        for tensor in sliced:
+            ttnn.deallocate(tensor)
+        ttnn.deallocate(combined)
+
+    def _capture_decode_traces(self):
+        if not self.use_trace:
+            return
+        if self._decode_trace_ids:
+            raise RuntimeError("Decode traces are already active")
+        if self.use_dflash:
+            for destination in self._draft_write_idxs + self._anchor_write_idxs:
+                self._copy_to_device(
+                    destination,
+                    torch.full((1,), -1, dtype=torch.int32),
+                    dtype=ttnn.int32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                )
+            empty_verify = torch.zeros(self.dflash_config.block_size, dtype=torch.long)
+            self._refresh_verify(empty_verify)
+            self._flush_host_copies()
+            ttnn.synchronize_device(self.mesh_device)
+            forwards = (self._draft_trace_forward, self._verify_trace_forward, self._append_trace_forward)
+        else:
+            empty_verify = torch.zeros(1, dtype=torch.long)
+            self._refresh_verify(empty_verify)
+            self._flush_host_copies()
+            ttnn.synchronize_device(self.mesh_device)
+            forwards = (self._verify_trace_forward,)
+
+        for forward in forwards:
+            forward()
+            ttnn.synchronize_device(self.mesh_device)
+        trace_ids = []
+        for forward in forwards:
+            trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=0)
+            try:
+                forward()
+            except Exception:
+                ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=0)
+                ttnn.release_trace(self.mesh_device, trace_id)
+                for captured_id in trace_ids:
+                    ttnn.release_trace(self.mesh_device, captured_id)
+                raise
+            ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=0)
+            trace_ids.append(trace_id)
+        ttnn.synchronize_device(self.mesh_device)
+        self._decode_trace_ids = tuple(trace_ids)
+
+    def _release_decode_traces(self):
+        for trace_id in self._decode_trace_ids:
+            ttnn.release_trace(self.mesh_device, trace_id)
+        self._decode_trace_ids = ()
+
+    def _read_ids(self, tensor, count: int) -> list[int]:
+        host = ttnn.to_torch(tensor)
+        return host.reshape(-1)[:count].to(torch.int64).tolist()
+
+    def _append_fixed_anchors(self, committed_count: int):
+        for position, destination in enumerate(self._anchor_write_idxs):
+            index = self._fixed_anchor_length + position if position < committed_count else -1
+            self._copy_to_device(
+                destination,
+                torch.tensor([index], dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+        self._flush_host_copies()
+        if self.use_trace:
+            ttnn.execute_trace(self.mesh_device, self._decode_trace_ids[2], cq_id=0, blocking=True)
+        else:
+            self._append_trace_forward()
+        self._fixed_anchor_length += committed_count
+        self._decode_absolute_position += committed_count
+
+    def _append_prompt_tokens(self, token_ids: list[int]) -> tuple[int, int, int]:
+        offset = 0
+        next_token = self.cached_next_token
+        chunked_tokens = 0
+        packed_tokens = 0
+        packed_block = self.dflash_config.block_size if self.use_dflash else 16
+        while offset < len(token_ids):
+            position = len(self.cached_token_ids)
+            remaining = len(token_ids) - offset
+            if position % PREFILL_ALIGNMENT == 0 and remaining >= PREFILL_ALIGNMENT:
+                chunk_len = min(PREFILL_CHUNK_SIZE, (remaining // PREFILL_ALIGNMENT) * PREFILL_ALIGNMENT)
+                processed = token_ids[offset : offset + chunk_len]
+                chunk_ids = torch.tensor(processed, dtype=torch.long).reshape(1, -1)
+                needs_next_token = offset + chunk_len == len(token_ids)
+                out = self.model(
+                    self.model.embed_input_ids(chunk_ids),
+                    is_decode=False,
+                    packed={
+                        "page_table": self.model.page_table,
+                        "chunk_start": position,
+                        "logical_length": chunk_len,
+                    },
+                    return_aux_hidden=self.use_dflash,
+                    last_token_only=needs_next_token,
+                    compute_logits=needs_next_token,
+                )
+                if self.use_dflash:
+                    logits_tt, _, taps = out
+                    prompt_aux = self._slice_and_concat_taps(taps, chunk_len)
+                    self.drafter.append_anchors(self.anchor_cache, prompt_aux)
+                    ttnn.deallocate(prompt_aux)
+                else:
+                    logits_tt = out
+                if needs_next_token:
+                    next_token = self._top1_at(logits_tt, 0)
+                chunked_tokens += chunk_len
+            else:
+                until_aligned = PREFILL_ALIGNMENT - (position % PREFILL_ALIGNMENT)
+                use_wide_pack = (position % PREFILL_ALIGNMENT != 0 and remaining >= until_aligned) or (
+                    position >= PREFILL_CHUNK_SIZE and remaining <= PHYSICAL_VERIFY_TOKENS
+                )
+                packed_capacity = PHYSICAL_VERIFY_TOKENS if use_wide_pack else packed_block
+                append_len = min(packed_capacity, remaining, until_aligned)
+                processed = token_ids[offset : offset + append_len]
+                chunk_ids = torch.tensor(processed, dtype=torch.long)
+                hidden, packed = self._packed_verify_inputs(chunk_ids, position)
+                needs_next_token = offset + append_len == len(token_ids)
+                out = self.model(
+                    hidden,
+                    is_decode=True,
+                    packed=packed,
+                    return_aux_hidden=self.use_dflash,
+                    last_token_only=needs_next_token,
+                    compute_logits=needs_next_token,
+                )
+                self.model.commit_decode_tails(append_len)
+                if self.use_dflash:
+                    logits_tt, _, taps = out
+                    prompt_aux = self._slice_and_concat_taps(taps, append_len)
+                    self.drafter.append_anchors(self.anchor_cache, prompt_aux)
+                    ttnn.deallocate(prompt_aux)
+                else:
+                    logits_tt = out
+                if needs_next_token:
+                    next_token = self._top1_at(logits_tt, 0)
+                self._release_packed_inputs(packed)
+                packed_tokens += append_len
+
+            self.cached_token_ids.extend(processed)
+            offset += len(processed)
+
+        if self.use_dflash and self.anchor_cache.length != len(self.cached_token_ids):
+            raise RuntimeError("Target and DFlash2 cache positions diverged during prefill")
+        if next_token is None:
+            raise RuntimeError("Cannot generate from an empty prompt cache")
+        self.cached_next_token = next_token
+        return next_token, chunked_tokens, packed_tokens
+
+    def _target_only_decode(
+        self,
+        bonus: int,
+        max_new_tokens: int,
+        on_token_ids: Callable[[list[int]], None] | None = None,
+    ):
+        generated = [bonus]
+        if on_token_ids:
+            on_token_ids(list(generated))
+        eos_ids = self.eos_token_ids
+        while len(generated) < max_new_tokens and generated[-1] not in eos_ids:
+            verify_ids = torch.tensor([bonus], dtype=torch.long)
+            self._refresh_verify(verify_ids)
+            self._flush_host_copies()
+            if self.use_trace:
+                ttnn.execute_trace(self.mesh_device, self._decode_trace_ids[0], cq_id=0, blocking=True)
+            else:
+                self._verify_trace_forward()
+            target_top1 = self._read_ids(self._verify_ids, 1)
+            self._decode_absolute_position += 1
+            self.cached_token_ids.append(bonus)
+            bonus = int(target_top1[0])
+            self.cached_next_token = bonus
+            generated.append(bonus)
+            if on_token_ids:
+                on_token_ids(list(generated))
+        return generated[:max_new_tokens], []
+
+    def _speculative_decode(
+        self,
+        bonus: int,
+        max_new_tokens: int,
+        on_token_ids: Callable[[list[int]], None] | None = None,
+    ):
+        generated = [bonus]
+        if on_token_ids:
+            on_token_ids(list(generated))
+        accepted_counts = []
+        eos_ids = self.eos_token_ids
+        profile_breakdown = os.getenv("MUSE_DECODE_BREAKDOWN") == "1"
+        breakdown = {"draft": 0.0, "select": 0.0, "verify": 0.0, "readback": 0.0, "commit": 0.0}
+        if self.use_trace and len(self._decode_trace_ids) != 3:
+            raise RuntimeError("Traced AR decode requires captured draft, verify, and append traces")
+
+        def stage_start():
+            if not profile_breakdown:
+                return 0.0
+            ttnn.synchronize_device(self.mesh_device)
+            return time.perf_counter()
+
+        def stage_end(name, started):
+            if profile_breakdown:
+                ttnn.synchronize_device(self.mesh_device)
+                breakdown[name] += time.perf_counter() - started
+
+        while len(generated) < max_new_tokens and generated[-1] not in eos_ids:
+            draft_started = stage_start()
+            self._refresh_fixed_draft(bonus)
+            self._flush_host_copies()
+            if self.use_trace:
+                ttnn.execute_trace(self.mesh_device, self._decode_trace_ids[0], cq_id=0, blocking=True)
+                topk_vals, topk_ids, hidden_proj = (
+                    self._draft_topk_vals,
+                    self._draft_topk_ids,
+                    self._draft_hidden_proj,
+                )
+            else:
+                topk_vals, topk_ids, hidden_proj = self._fixed_draft_forward()
+            stage_end("draft", draft_started)
+
+            select_started = stage_start()
+            drafts = self.drafter.select_draft_tokens(topk_vals, topk_ids, hidden_proj, bonus)
+            if not self.use_trace:
+                ttnn.deallocate(topk_vals)
+                ttnn.deallocate(topk_ids)
+                ttnn.deallocate(hidden_proj)
+            stage_end("select", select_started)
+
+            verify_started = stage_start()
+            verify_ids = torch.tensor([bonus] + drafts, dtype=torch.long)
+            self._refresh_verify(verify_ids)
+            self._flush_host_copies()
+            if self.use_trace:
+                ttnn.execute_trace(self.mesh_device, self._decode_trace_ids[1], cq_id=0, blocking=True)
+            else:
+                self._verify_trace_forward()
+            stage_end("verify", verify_started)
+
+            readback_started = stage_start()
+            target_top1 = self._read_ids(self._verify_ids, self.dflash_config.block_size)
+            stage_end("readback", readback_started)
+
+            matches = 0
+            while matches < len(drafts) and drafts[matches] == target_top1[matches]:
+                matches += 1
+            accepted_counts.append(matches)
+
+            room = max_new_tokens - len(generated)
+            accepted_count = min(matches, room)
+            for index, token in enumerate(drafts[:accepted_count]):
+                if token in eos_ids:
+                    accepted_count = index + 1
+                    break
+            committed_inputs = accepted_count + 1
+            commit_started = stage_start()
+            self._append_fixed_anchors(committed_inputs)
+            stage_end("commit", commit_started)
+            committed_ids = [bonus] + drafts[:accepted_count]
+            self.cached_token_ids.extend(committed_ids)
+            self.cached_next_token = int(target_top1[committed_inputs - 1])
+
+            accepted = drafts[:accepted_count]
+            generated.extend(accepted)
+            if len(generated) >= max_new_tokens or any(token in eos_ids for token in accepted):
+                if on_token_ids:
+                    on_token_ids(list(generated[:max_new_tokens]))
+                break
+            bonus = int(target_top1[matches])
+            generated.append(bonus)
+            if on_token_ids:
+                on_token_ids(list(generated))
+
+        generated = generated[:max_new_tokens]
+        for index, token in enumerate(generated):
+            if token in eos_ids:
+                generated = generated[: index + 1]
+                break
+        if profile_breakdown:
+            cycles = len(accepted_counts)
+            total = sum(breakdown.values())
+            print(
+                "decode breakdown: "
+                + "; ".join(f"{name}={seconds:.6f}s" for name, seconds in breakdown.items())
+                + f"; total={total:.6f}s; cycles={cycles}; generated={len(generated)}; "
+                + f"accepted={sum(accepted_counts)}",
+                flush=True,
+            )
+        return generated, accepted_counts
+
+    def generate(
+        self,
+        prompt: str | list[dict],
+        max_new_tokens: int = 32,
+        *,
+        tools: list[dict] | None = None,
+        reasoning_strength: str = "low",
+        tool_namespace_descriptions: dict[str, str] | None = None,
+        current_date: str | None = None,
+        knowledge_cutoff: str | None = None,
+        on_token_ids: Callable[[list[int]], None] | None = None,
+    ) -> GenerationResult:
+        if max_new_tokens < 1:
+            return GenerationResult("", [], [], 0.0, finish_reason="length")
+        started = time.perf_counter()
+        tokenization_started = time.perf_counter()
+        input_ids = self._tokenize(
+            prompt,
+            tools=tools,
+            reasoning_strength=reasoning_strength,
+            tool_namespace_descriptions=tool_namespace_descriptions,
+            current_date=current_date,
+            knowledge_cutoff=knowledge_cutoff,
+        )
+        tokenization_seconds = time.perf_counter() - tokenization_started
+        prompt_tokens = [int(token) for token in input_ids[0].tolist()]
+        prompt_len = len(prompt_tokens)
+        block_margin = self.dflash_config.block_size if self.use_dflash else 1
+        if prompt_len + max_new_tokens + block_margin > self.max_seq_len:
+            raise ValueError("Prompt plus generation exceeds max_seq_len")
+        if self.use_dflash and max_new_tokens > DFLASH_CACHE_CAPACITY - self.dflash_config.block_size:
+            raise ValueError(
+                f"One DFlash2 completion supports at most {DFLASH_CACHE_CAPACITY - self.dflash_config.block_size} tokens"
+            )
+        prefix_reused = len(self.cached_token_ids)
+        if prompt_tokens[:prefix_reused] != self.cached_token_ids:
+            self._reset_session_cache()
+            prefix_reused = 0
+        suffix = prompt_tokens[prefix_reused:]
+        prefill_started = time.perf_counter()
+        if suffix:
+            bonus, chunked_prefill_tokens, packed_prefill_tokens = self._append_prompt_tokens(suffix)
+            ttnn.synchronize_device(self.mesh_device)
+        else:
+            bonus = self.cached_next_token
+            chunked_prefill_tokens = 0
+            packed_prefill_tokens = 0
+        prefill_seconds = time.perf_counter() - prefill_started if suffix else 0.0
+        if bonus is None:
+            raise RuntimeError("Cached prompt is missing its next-token prediction")
+
+        snapshot_started = time.perf_counter()
+        target_prompt_state = self.model.clone_prefill_state()
+        dflash_prompt_state = self.drafter.clone_anchor_cache(self.anchor_cache) if self.use_dflash else None
+        cache_snapshot_seconds = 0.0
+        decode_seconds = 0.0
+        try:
+            self._prepare_fixed_decode(max_new_tokens)
+            self._capture_decode_traces()
+            ttnn.synchronize_device(self.mesh_device)
+            cache_snapshot_seconds = time.perf_counter() - snapshot_started
+            decode_started = time.perf_counter()
+            if self.use_dflash:
+                generated, accepted_counts = self._speculative_decode(
+                    bonus,
+                    max_new_tokens,
+                    on_token_ids=on_token_ids,
+                )
+            else:
+                generated, accepted_counts = self._target_only_decode(
+                    bonus,
+                    max_new_tokens,
+                    on_token_ids=on_token_ids,
+                )
+            ttnn.synchronize_device(self.mesh_device)
+            decode_seconds = time.perf_counter() - decode_started
+        finally:
+            if self._decode_trace_ids:
+                self._release_decode_traces()
+            restore_started = time.perf_counter()
+            self.model.restore_prefill_state(target_prompt_state)
+            if self.use_dflash:
+                self.drafter.clear_anchor_cache(self.anchor_cache)
+                self.anchor_cache = dflash_prompt_state
+            self.cached_token_ids = list(prompt_tokens)
+            self.cached_next_token = bonus
+            ttnn.synchronize_device(self.mesh_device)
+            cache_snapshot_seconds += time.perf_counter() - restore_started
+
+        parsed = parse_tokenizer_response(
+            self.tokenizer,
+            generated,
+            tools=tools,
+            reached_stop_token=bool(generated and generated[-1] in self.eos_token_ids),
+        )
+        return GenerationResult(
+            text=parsed.content or "",
+            token_ids=generated,
+            accepted_drafts=accepted_counts,
+            elapsed_seconds=time.perf_counter() - started,
+            reasoning_content=parsed.reasoning_content,
+            tool_calls=parsed.tool_calls,
+            recipient=parsed.recipient,
+            finish_reason=parsed.finish_reason,
+            prompt_tokens=prompt_len,
+            cached_prompt_tokens=prefix_reused,
+            prefilled_prompt_tokens=len(suffix),
+            chunked_prefill_tokens=chunked_prefill_tokens,
+            packed_prefill_tokens=packed_prefill_tokens,
+            tokenization_seconds=tokenization_seconds,
+            prefill_seconds=prefill_seconds,
+            cache_snapshot_seconds=cache_snapshot_seconds,
+            decode_seconds=decode_seconds,
+        )
+
+
+def _usage(result: GenerationResult) -> dict:
+    return {
+        "prompt_tokens": result.prompt_tokens,
+        "completion_tokens": len(result.token_ids),
+        "total_tokens": result.prompt_tokens + len(result.token_ids),
+        "prompt_tokens_details": {"cached_tokens": result.cached_prompt_tokens},
+    }
+
+
+def _dflash_metrics(result: GenerationResult) -> dict:
+    return {
+        "accepted_drafts": result.accepted_drafts,
+        "mean_accepted": (
+            sum(result.accepted_drafts) / len(result.accepted_drafts) if result.accepted_drafts else 0.0
+        ),
+        "elapsed_seconds": result.elapsed_seconds,
+        "tokens_per_second": result.tokens_per_second,
+        "prefilled_prompt_tokens": result.prefilled_prompt_tokens,
+        "chunked_prefill_tokens": result.chunked_prefill_tokens,
+        "packed_prefill_tokens": result.packed_prefill_tokens,
+        "prefill_seconds": result.prefill_seconds,
+        "prefill_tokens_per_second": result.prefill_tokens_per_second,
+        "decode_seconds": result.decode_seconds,
+        "decode_tokens_per_second": result.decode_tokens_per_second,
+        "ar_decode_tokens": result.ar_decode_tokens,
+        "ar_decode_tokens_per_second": result.ar_decode_tokens_per_second,
+        "tokenization_seconds": result.tokenization_seconds,
+        "cache_snapshot_seconds": result.cache_snapshot_seconds,
+    }
+
+
+def build_app(engine: Engine):
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+
+    app = FastAPI(title="Muse Glimmer 1.5 p150a (DFlash2)")
+    request_lock = threading.Lock()
+
+    @app.get("/health")
+    def health():
+        return {
+            "status": "ok",
+            "model": MODEL_NAME,
+            "speculator": "native-dflash2" if engine.use_dflash else "none",
+            "max_seq_len": engine.max_seq_len,
+        }
+
+    @app.get("/v1/models")
+    def list_models():
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": MODEL_NAME,
+                    "object": "model",
+                    "owned_by": "meta-models",
+                }
+            ],
+        }
+
+    def generate(request: ChatRequest, active_tools, *, on_token_ids=None):
+        ctk = request.chat_template_kwargs or {}
+        effort = (
+            request.reasoning_effort
+            or ctk.get("reasoning_effort")
+            or request.reasoning_strength
+            or ctk.get("reasoning_strength")
+            or "low"
+        )
+        cutoff = request.cutoff_date or request.knowledge_cutoff
+        return engine.generate(
+            request.messages,
+            request.max_tokens,
+            tools=active_tools,
+            reasoning_strength=effort,
+            tool_namespace_descriptions=request.tool_namespace_descriptions,
+            current_date=request.current_date,
+            knowledge_cutoff=cutoff,
+            on_token_ids=on_token_ids,
+        )
+
+    def stream_completion(request: ChatRequest, active_tools):
+        completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+        created = int(time.time())
+        base = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": MODEL_NAME,
+        }
+        if (request.stream_options or {}).get("include_usage"):
+            base["usage"] = None
+        output = queue.Queue()
+
+        def run_generation():
+            try:
+                with request_lock:
+                    result = generate(request, active_tools, on_token_ids=lambda ids: output.put(("tokens", ids)))
+                output.put(("result", result))
+            except Exception as error:
+                output.put(("error", error))
+
+        threading.Thread(target=run_generation, daemon=True, name="muse-glimmer-stream").start()
+        decoder = IncrementalMuseResponse(engine.tokenizer)
+
+        def event(payload):
+            return f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+
+        yield event(
+            {
+                **base,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+            }
+        )
+        while True:
+            kind, payload = output.get()
+            if kind == "tokens":
+                for delta_kind, text in decoder.update(payload):
+                    key = "reasoning_content" if delta_kind == "reasoning" else "content"
+                    yield event({**base, "choices": [{"index": 0, "delta": {key: text}, "finish_reason": None}]})
+                continue
+            if kind == "error":
+                error_type = "invalid_request_error" if isinstance(payload, ValueError) else "server_error"
+                yield event({"error": {"message": str(payload), "type": error_type}})
+                yield "data: [DONE]\n\n"
+                return
+
+            result = payload
+            for delta_kind, text in decoder.finish(result):
+                key = "reasoning_content" if delta_kind == "reasoning" else "content"
+                yield event({**base, "choices": [{"index": 0, "delta": {key: text}, "finish_reason": None}]})
+            for index, tool_call in enumerate(result.tool_calls or []):
+                yield event(
+                    {
+                        **base,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"tool_calls": [{"index": index, **tool_call}]},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                )
+            yield event(
+                {
+                    **base,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": result.finish_reason}],
+                }
+            )
+            if (request.stream_options or {}).get("include_usage"):
+                yield event({**base, "choices": [], "usage": _usage(result), "dflash": _dflash_metrics(result)})
+            yield "data: [DONE]\n\n"
+            return
+
+    @app.post("/v1/chat/completions")
+    def chat(request: ChatRequest):
+        from fastapi import HTTPException
+
+        try:
+            if request.tool_choice not in (None, "auto", "none"):
+                raise ValueError("tool_choice supports only 'auto' or 'none'")
+            active_tools = None if request.tool_choice == "none" else request.tools
+            if request.stream:
+                return StreamingResponse(
+                    stream_completion(request, active_tools),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+            with request_lock:
+                result = generate(request, active_tools)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        message = {"role": "assistant", "content": result.text or None}
+        if result.reasoning_content:
+            message["reasoning_content"] = result.reasoning_content
+        if result.tool_calls:
+            message["tool_calls"] = result.tool_calls
+        return {
+            "id": f"chatcmpl-{uuid.uuid4().hex}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": MODEL_NAME,
+            "choices": [{"index": 0, "message": message, "finish_reason": result.finish_reason}],
+            "usage": _usage(result),
+            "dflash": _dflash_metrics(result),
+        }
+
+    return app
+
+
+def run_server(args=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
+    parser.add_argument("--assistant-path", default=DEFAULT_ASSISTANT_PATH)
+    parser.add_argument("--assistant-cache-path")
+    parser.add_argument("--no-dflash", action="store_true", help="Disable DFlash2 speculative decoding (target-only)")
+    parser.add_argument(
+        "--dflash-mlp-dtype",
+        choices=("bfp4", "bfp8"),
+        default="bfp8",
+        help="DFlash2 MLP weight precision on device (bfp8 recommended for high acceptance; bfp4 saves ~1 GB VRAM)",
+    )
+    parser.add_argument("--max-seq-len", type=int, default=8192)
+    parser.add_argument(
+        "--use-trace",
+        action="store_true",
+        help="Experimental: capture TTNN Metal decode traces (default eager avoids Blackhole multi-trace aliasing)",
+    )
+    parser.add_argument("--trace-region-size", type=int, default=DEFAULT_TRACE_REGION_SIZE)
+    parser.add_argument("--prompt")
+    parser.add_argument("--max-new-tokens", type=int, default=64)
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8000)
+    opts = parser.parse_args(args)
+
+    dflash_mlp_dtype = ttnn.bfloat8_b if opts.dflash_mlp_dtype == "bfp8" else ttnn.bfloat4_b
+    mesh_device = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 1),
+        trace_region_size=opts.trace_region_size if opts.use_trace else 0,
+    )
+    engine = Engine(
+        mesh_device,
+        opts.model_path,
+        opts.assistant_path,
+        opts.max_seq_len,
+        assistant_cache_path=opts.assistant_cache_path,
+        use_dflash=not opts.no_dflash,
+        dflash_mlp_dtype=dflash_mlp_dtype,
+        use_trace=opts.use_trace,
+    )
+    if opts.prompt is not None:
+        try:
+            result = engine.generate(opts.prompt, opts.max_new_tokens)
+            if result.reasoning_content:
+                print(f"<reasoning>\n{result.reasoning_content}\n</reasoning>", flush=True)
+            print(result.text, flush=True)
+            print(
+                f"DFlash2 accepted drafts per verify: {result.accepted_drafts}; "
+                f"elapsed={result.elapsed_seconds:.2f}s; end-to-end tok/s={result.tokens_per_second:.2f}; "
+                f"prefill tok/s={result.prefill_tokens_per_second:.2f}; "
+                f"AR decode tokens={result.ar_decode_tokens}; "
+                f"AR decode tok/s={result.ar_decode_tokens_per_second:.2f}",
+                flush=True,
+            )
+        finally:
+            ttnn.close_mesh_device(mesh_device)
+        return
+
+    import uvicorn
+
+    try:
+        uvicorn.run(build_app(engine), host=opts.host, port=opts.port)
+    finally:
+        ttnn.close_mesh_device(mesh_device)
+
+
+if __name__ == "__main__":
+    run_server()
