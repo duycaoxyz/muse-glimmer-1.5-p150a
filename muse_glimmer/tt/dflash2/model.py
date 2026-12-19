@@ -68,6 +68,8 @@ class DFlash2Drafter:
         *,
         safetensors_dir: str | None = None,
         target_lm_head,
+        target_fast_head=None,
+        stream_decode: bool = True,
     ):
         if mesh_device.get_num_devices() != 1:
             raise ValueError("Muse Glimmer DFlash2 supports one device only")
@@ -105,9 +107,11 @@ class DFlash2Drafter:
             fc_dtype=fc_dtype,
             safetensors_dir=safetensors_dir,
             proj_cfg=self._ck,
+            stream_decode=stream_decode,
         )
         self.selector = HostCandidateSelector.from_checkpoint(safetensors_dir)
         self.target_lm_head = target_lm_head
+        self.target_fast_head = target_fast_head
         self._q_sharded_mem_cache = {}
         self.topk_chunks = vocab_chunk_ranges(config.vocab_size)
         self.topk_offsets = [start for start, _ in self.topk_chunks]
@@ -395,22 +399,41 @@ class DFlash2Drafter:
         )
         mlp_in, mlp_dyn = layer_w.mlp_conv.prepare(mlp_norm)
         ttnn.deallocate(mlp_norm)
-        gate = ttnn.linear(
-            mlp_in, layer_w.mlp_gate, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck_mlp
-        )
-        up = ttnn.linear(
-            mlp_in, layer_w.mlp_up, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck_mlp
-        )
-        ttnn.deallocate(mlp_in)
-        mlp_intermediate = ttnn.multiply(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
-        ttnn.deallocate(gate)
-        ttnn.deallocate(up)
-        mlp_out = ttnn.linear(
-            mlp_intermediate,
-            layer_w.mlp_down,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            compute_kernel_config=self._ck_mlp,
-        )
+        if layer_w.unstream_mlp_gate_up is not None:
+            w_gate, w_up = layer_w.unstream_mlp_gate_up()
+            gate = ttnn.linear(mlp_in, w_gate, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck_mlp)
+            ttnn.deallocate(w_gate)
+            up = ttnn.linear(mlp_in, w_up, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck_mlp)
+            ttnn.deallocate(w_up)
+            ttnn.deallocate(mlp_in)
+            mlp_intermediate = ttnn.multiply(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
+            ttnn.deallocate(gate)
+            ttnn.deallocate(up)
+            w_down = layer_w.unstream_mlp_down()
+            mlp_out = ttnn.linear(
+                mlp_intermediate,
+                w_down,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                compute_kernel_config=self._ck_mlp,
+            )
+            ttnn.deallocate(w_down)
+        else:
+            gate = ttnn.linear(
+                mlp_in, layer_w.mlp_gate, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck_mlp
+            )
+            up = ttnn.linear(
+                mlp_in, layer_w.mlp_up, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self._ck_mlp
+            )
+            ttnn.deallocate(mlp_in)
+            mlp_intermediate = ttnn.multiply(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
+            ttnn.deallocate(gate)
+            ttnn.deallocate(up)
+            mlp_out = ttnn.linear(
+                mlp_intermediate,
+                layer_w.mlp_down,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                compute_kernel_config=self._ck_mlp,
+            )
         ttnn.deallocate(mlp_intermediate)
         mlp_conv_out = layer_w.mlp_conv.finish(mlp_out, mlp_dyn)
         ttnn.deallocate(mlp_out)
@@ -459,13 +482,30 @@ class DFlash2Drafter:
             ttnn.deallocate(draft_hidden)
             draft_hidden = trimmed
         draft_hidden_for_head = draft_hidden[:, :, 1:, :]
-        raw_logits = ttnn.linear(
-            draft_hidden_for_head,
-            self._head_weight(),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            compute_kernel_config=self._ck,
-        )
-        draft_logits = self._apply_logit_scaling_and_softcap(raw_logits)
+        if self.target_fast_head is not None:
+            draft_logits = self.target_fast_head.logits(
+                draft_hidden_for_head,
+                rows=int(draft_hidden_for_head.shape[2]),
+                out_dtype=ttnn.bfloat16,
+                pad_zero=False,
+            )
+            if self.target_fast_head.padded_vocab != cfg.vocab_size:
+                trimmed = ttnn.slice(
+                    draft_logits,
+                    [0, 0, 0, 0],
+                    [1, 1, int(draft_logits.shape[2]), cfg.vocab_size],
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                ttnn.deallocate(draft_logits)
+                draft_logits = trimmed
+        else:
+            raw_logits = ttnn.linear(
+                draft_hidden_for_head,
+                self._head_weight(),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                compute_kernel_config=self._ck,
+            )
+            draft_logits = self._apply_logit_scaling_and_softcap(raw_logits)
         hidden_proj = ttnn.linear(
             draft_hidden_for_head,
             self.weights.selector_hidden_proj,
@@ -724,14 +764,20 @@ class DFlash2Drafter:
             )
             mlp_in, mlp_dyn = weights.mlp_conv.prepare(mlp_norm)
             ttnn.deallocate(mlp_norm)
-            gate = self._linear(mlp_in, weights.mlp_gate, self._ck_mlp)
-            up = self._linear(mlp_in, weights.mlp_up, self._ck_mlp)
-            ttnn.deallocate(mlp_in)
-            intermediate = ttnn.multiply(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
-            ttnn.deallocate(gate)
-            ttnn.deallocate(up)
-            down = self._linear(intermediate, weights.mlp_down, self._ck_mlp)
-            ttnn.deallocate(intermediate)
+            if weights.stream_mlp_gate_up is not None:
+                intermediate = weights.stream_mlp_gate_up(mlp_in, rows=block, x_first=True)
+                ttnn.deallocate(mlp_in)
+                down = weights.stream_mlp_down(intermediate, rows=block, x_first=True)
+                ttnn.deallocate(intermediate)
+            else:
+                gate = self._linear(mlp_in, weights.mlp_gate, self._ck_mlp)
+                up = self._linear(mlp_in, weights.mlp_up, self._ck_mlp)
+                ttnn.deallocate(mlp_in)
+                intermediate = ttnn.multiply(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
+                ttnn.deallocate(gate)
+                ttnn.deallocate(up)
+                down = self._linear(intermediate, weights.mlp_down, self._ck_mlp)
+                ttnn.deallocate(intermediate)
             down_conv = weights.mlp_conv.finish(down, mlp_dyn)
             ttnn.deallocate(down)
             ttnn.deallocate(mlp_dyn)
@@ -743,13 +789,16 @@ class DFlash2Drafter:
             stream, weight=self.weights.final_norm, epsilon=cfg.rms_norm_eps, compute_kernel_config=self._norm_ck
         )
         ttnn.deallocate(stream)
-        raw_logits = ttnn.linear(
-            hidden,
-            self._head_weight(),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            compute_kernel_config=self._ck,
-        )
-        logits = self._apply_logit_scaling_and_softcap(raw_logits)
+        if self.target_fast_head is not None:
+            logits = self.target_fast_head.logits(hidden, rows=block, out_dtype=ttnn.bfloat16, pad_zero=True)
+        else:
+            raw_logits = ttnn.linear(
+                hidden,
+                self._head_weight(),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                compute_kernel_config=self._ck,
+            )
+            logits = self._apply_logit_scaling_and_softcap(raw_logits)
         topk_vals, topk_ids, _ = device_chunked_topk(logits, cfg.vocab_size)
         ttnn.deallocate(logits)
         hidden_proj = ttnn.linear(

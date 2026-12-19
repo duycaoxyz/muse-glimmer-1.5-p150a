@@ -27,6 +27,7 @@ class MuseGlimmerDecoderLayer:
         kv_cache_dtype=ttnn.bfloat16,
         mlp_down_dtype=None,
         mlp_down_cache_path=None,
+        stream_decode: bool = True,
     ):
         layer_state = substate(state_dict, f"model.language_model.layers.{layer_idx}")
 
@@ -66,6 +67,9 @@ class MuseGlimmerDecoderLayer:
             mlp_cache,
             down_dtype=mlp_down_dtype,
             down_cache_path=down_cache,
+            stream_decode=stream_decode,
+            hidden_size=hf_config.hidden_size,
+            intermediate_size=hf_config.intermediate_size,
         )
 
     def __call__(self, hidden_states, rope_mats, *, kv_cache=None, is_decode=False, packed=None):
@@ -86,7 +90,8 @@ class MuseGlimmerDecoderLayer:
 
         residual = hidden_states
         normalized = self.pre_feedforward_layernorm.forward(hidden_states)
-        feed_forward = self.mlp(normalized)
+        decode_rows = int(packed["real_p"]) if (is_decode and packed is not None and "real_p" in packed) else None
+        feed_forward = self.mlp(normalized, decode_rows=decode_rows)
         normalized.deallocate(True)
         feed_forward = self.post_feedforward_layernorm.forward(feed_forward)
         hidden_states = ttnn.add(residual, feed_forward)

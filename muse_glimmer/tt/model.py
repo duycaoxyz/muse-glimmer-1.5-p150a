@@ -9,6 +9,12 @@ from loguru import logger
 
 import ttnn
 from muse_glimmer.tt.attention.kv_cache import PAGE_BLOCK_SIZE
+from muse_glimmer.tt.fast import (
+    FastHead,
+    StreamUnstreamer,
+    choose_head_preset,
+    head_weight_from_state_dict,
+)
 from muse_glimmer.tt.layer import MuseGlimmerDecoderLayer
 from muse_glimmer.tt.rms_norm import RMSNorm
 from muse_glimmer.utils.general_utils import cached_tensor_placeholder, get_cache_file_name
@@ -65,6 +71,7 @@ class MuseGlimmerModel:
         kv_cache_dtype=ttnn.bfloat16,
         mlp_bfp8_layers=None,
         mlp_down_bfp8_layers=None,
+        stream_decode: bool = True,
     ):
         if device.get_num_devices() != 1:
             raise ValueError("Muse Glimmer supports one device only")
@@ -77,6 +84,7 @@ class MuseGlimmerModel:
         self.embed_norm_eps = hf_config.rms_norm_eps
         self.max_seq_len = max_seq_len
         self.page_block_size = PAGE_BLOCK_SIZE
+        self.stream_decode = bool(stream_decode)
         self._state_dict = state_dict
         self._embed_key = "model.language_model.embed_tokens.weight"
         self._embed_weight_cpu = None
@@ -93,18 +101,52 @@ class MuseGlimmerModel:
         if not hasattr(state_dict, "get_tensor_rows"):
             self._embed_weight_cpu = state_dict[self._embed_key]
 
-        lm_head_cache = get_cache_file_name(tensor_cache_path, "lm_head.weight")
-        lm_head = cached_tensor_placeholder(lm_head_cache, lm_head_dtype, ttnn.TILE_LAYOUT)
-        if lm_head is None:
-            lm_head = state_dict["lm_head.weight"].transpose(0, 1).unsqueeze(0).unsqueeze(0)
-        self.lm_head_weight = ttnn.as_tensor(
-            lm_head,
-            device=device,
-            dtype=lm_head_dtype,
-            layout=ttnn.TILE_LAYOUT,
-            cache_file_name=lm_head_cache,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        self.lm_head_preset = None
+        self.fast_head = None
+        self.unstream_lm_head = None
+        if self.stream_decode:
+            self.lm_head_preset = choose_head_preset(hf_config.hidden_size, hf_config.vocab_size, lm_head_dtype)
+            lm_head_cache = get_cache_file_name(tensor_cache_path, f"lm_head.weight.{self.lm_head_preset.tag}")
+            lm_head = cached_tensor_placeholder(lm_head_cache, lm_head_dtype, ttnn.TILE_LAYOUT)
+            if lm_head is None:
+                lm_head = head_weight_from_state_dict(
+                    state_dict,
+                    "lm_head.weight",
+                    self.lm_head_preset,
+                    hidden_size=hf_config.hidden_size,
+                    vocab_size=hf_config.vocab_size,
+                )
+            self.lm_head_weight = ttnn.as_tensor(
+                lm_head,
+                device=device,
+                dtype=lm_head_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                cache_file_name=lm_head_cache,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            del lm_head
+            self.fast_head = FastHead(
+                device,
+                self.lm_head_weight,
+                self.lm_head_preset,
+                vocab_size=hf_config.vocab_size,
+                output_multiplier=hf_config.output_multiplier,
+                logit_softcap=hf_config.final_logit_softcapping,
+            )
+            self.unstream_lm_head = StreamUnstreamer(device, self.lm_head_weight, self.lm_head_preset)
+        else:
+            lm_head_cache = get_cache_file_name(tensor_cache_path, "lm_head.weight")
+            lm_head = cached_tensor_placeholder(lm_head_cache, lm_head_dtype, ttnn.TILE_LAYOUT)
+            if lm_head is None:
+                lm_head = state_dict["lm_head.weight"].transpose(0, 1).unsqueeze(0).unsqueeze(0)
+            self.lm_head_weight = ttnn.as_tensor(
+                lm_head,
+                device=device,
+                dtype=lm_head_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                cache_file_name=lm_head_cache,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
 
         layer_count = hf_config.num_hidden_layers
         full_bfp8_set = set(mlp_bfp8_layers or ())
@@ -131,6 +173,7 @@ class MuseGlimmerModel:
                     kv_cache_dtype,
                     mlp_down_dtype=layer_down_dtype,
                     mlp_down_cache_path=layer_down_cache,
+                    stream_decode=self.stream_decode,
                 )
             )
         self.tt_kv_cache = [layer.self_attn.kv_cache for layer in self.layers]
@@ -207,6 +250,7 @@ class MuseGlimmerModel:
         compute_logits=True,
         apply_softcap=True,
         return_final_hidden=False,
+        argmax_ids_out=None,
     ):
         logical_seq_len = int(hidden_states.shape[2])
         if not is_decode and packed is None:
@@ -253,25 +297,69 @@ class MuseGlimmerModel:
             hidden_states = last
         hidden_states = self.norm.forward(hidden_states)
         final_hidden = ttnn.clone(hidden_states, memory_config=ttnn.DRAM_MEMORY_CONFIG) if return_final_hidden else None
-        logits = ttnn.linear(
-            hidden_states,
-            self.lm_head_weight,
-            compute_kernel_config=self.lm_head_compute_kernel_config,
-        )
-        hidden_states.deallocate(True)
-        if apply_softcap:
-            if self.final_logit_softcapping > 0:
-                cap = self.final_logit_softcapping
-                scaled = ttnn.mul(logits, self.output_multiplier / cap)
+
+        head_rows = int(hidden_states.shape[2])
+        if self.fast_head is not None and argmax_ids_out is not None and apply_softcap:
+            rows = 1 if last_token_only else (int(packed["real_p"]) if (is_decode and packed is not None) else head_rows)
+            self.fast_head.argmax_only(hidden_states, argmax_ids_out, rows=rows)
+            hidden_states.deallocate(True)
+            logits = argmax_ids_out
+        elif self.fast_head is not None and head_rows <= 32 and apply_softcap:
+            rows = 1 if last_token_only else (int(packed["real_p"]) if (is_decode and packed is not None) else head_rows)
+            logits = self.fast_head.logits(
+                hidden_states,
+                rows=rows,
+                out_dtype=ttnn.bfloat16,
+                pad_zero=(head_rows == 32 and rows <= 16),
+            )
+            hidden_states.deallocate(True)
+            if self.fast_head.padded_vocab != self.vocab_size:
+                trimmed = ttnn.slice(
+                    logits,
+                    [0, 0, 0, 0],
+                    [1, 1, int(logits.shape[2]), self.vocab_size],
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
                 ttnn.deallocate(logits)
-                t = ttnn.tanh(scaled)
-                ttnn.deallocate(scaled)
-                logits = ttnn.mul(t, cap)
-                ttnn.deallocate(t)
+                logits = trimmed
+        else:
+            if self.unstream_lm_head is not None:
+                lm_w = self.unstream_lm_head()
+                logits = ttnn.linear(
+                    hidden_states,
+                    lm_w,
+                    compute_kernel_config=self.lm_head_compute_kernel_config,
+                )
+                lm_w.deallocate(True)
+                if int(logits.shape[-1]) != self.vocab_size:
+                    trimmed = ttnn.slice(
+                        logits,
+                        [0, 0, 0, 0],
+                        [1, 1, int(logits.shape[2]), self.vocab_size],
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    ttnn.deallocate(logits)
+                    logits = trimmed
             else:
-                scaled = ttnn.mul(logits, self.output_multiplier)
-                ttnn.deallocate(logits)
-                logits = scaled
+                logits = ttnn.linear(
+                    hidden_states,
+                    self.lm_head_weight,
+                    compute_kernel_config=self.lm_head_compute_kernel_config,
+                )
+            hidden_states.deallocate(True)
+            if apply_softcap:
+                if self.final_logit_softcapping > 0:
+                    cap = self.final_logit_softcapping
+                    scaled = ttnn.mul(logits, self.output_multiplier / cap)
+                    ttnn.deallocate(logits)
+                    t = ttnn.tanh(scaled)
+                    ttnn.deallocate(scaled)
+                    logits = ttnn.mul(t, cap)
+                    ttnn.deallocate(t)
+                else:
+                    scaled = ttnn.mul(logits, self.output_multiplier)
+                    ttnn.deallocate(logits)
+                    logits = scaled
         if return_aux_hidden:
             return logits, final_hidden, [taps[layer_idx] for layer_idx in self._aux_tap_layers]
         if return_final_hidden:

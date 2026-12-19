@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Muse Glimmer 1.5 DFlash2 weight loading."""
+"""Muse Glimmer 1.5 DFlash2 weight loading (standard or DRAM-streaming MLP)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,13 @@ from pathlib import Path
 import torch
 import ttnn
 
+from muse_glimmer.tt.fast import (
+    PRESETS,
+    StreamDecodeMatmul,
+    StreamUnstreamer,
+    choose_preset_for_shape,
+    stream_weight_torch,
+)
 from muse_glimmer.utils.general_utils import cached_tensor_placeholder, get_cache_file_name
 from muse_glimmer.utils.lazy_state_dict import LazyStateDict
 
@@ -26,11 +33,15 @@ class DFlash2LayerWeights:
     o_proj: ttnn.Tensor
     q_norm: ttnn.Tensor
     k_norm: ttnn.Tensor
-    mlp_gate: ttnn.Tensor
-    mlp_up: ttnn.Tensor
-    mlp_down: ttnn.Tensor
+    mlp_gate: ttnn.Tensor | None
+    mlp_up: ttnn.Tensor | None
+    mlp_down: ttnn.Tensor | None
     attention_conv: TtDynamicCausalConv
     mlp_conv: TtDynamicCausalConv
+    stream_mlp_gate_up: StreamDecodeMatmul | None = None
+    stream_mlp_down: StreamDecodeMatmul | None = None
+    unstream_mlp_gate_up: StreamUnstreamer | None = None
+    unstream_mlp_down: StreamUnstreamer | None = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +63,7 @@ def load_dflash2_weights(
     *,
     safetensors_dir: str | Path | None = None,
     proj_cfg=None,
+    stream_decode: bool = True,
 ) -> DFlash2Weights:
     if mesh_device.get_num_devices() != 1:
         raise ValueError("Muse Glimmer DFlash2 supports one device only")
@@ -61,6 +73,20 @@ def load_dflash2_weights(
     source = LazyStateDict(Path(safetensors_dir))
     cache_root = Path(cache_dir or Path(safetensors_dir) / "tensor_cache_dflash2_p150a")
     cache_root.mkdir(parents=True, exist_ok=True)
+
+    use_stream_mlp = bool(stream_decode)
+    gu_preset = None
+    dn_preset = None
+    if use_stream_mlp:
+        try:
+            gu_preset = choose_preset_for_shape(
+                config.hidden_size, config.intermediate_size, glu=True, base=PRESETS["dflash_mlp_gate_up"]
+            )
+            dn_preset = choose_preset_for_shape(
+                config.intermediate_size, config.hidden_size, glu=False, base=PRESETS["dflash_mlp_down"]
+            )
+        except ValueError:
+            use_stream_mlp = False
 
     def matmul(key: str, dtype, cache_key: str | None = None):
         stem = get_cache_file_name(cache_root, cache_key or key)
@@ -126,6 +152,8 @@ def load_dflash2_weights(
             proj_cfg=proj_cfg,
         )
 
+    mlp_fidelity = ttnn.MathFidelity.HiFi2  # DFlash2 outlier channels need HiFi2 + FP32 DEST
+
     layers = []
     for layer_idx in range(config.num_hidden_layers):
         prefix = f"layers.{layer_idx}"
@@ -137,6 +165,47 @@ def load_dflash2_weights(
         ttnn.deallocate(q_proj)
         ttnn.deallocate(k_proj)
         ttnn.deallocate(v_proj)
+
+        if use_stream_mlp:
+            gu_stem = get_cache_file_name(cache_root, f"{prefix}.mlp.gate_up_proj.{gu_preset.tag}")
+            gu_host = cached_tensor_placeholder(gu_stem, mlp_dtype, ttnn.TILE_LAYOUT)
+            if gu_host is None:
+                wg_t = source[f"{prefix}.mlp.gate_proj.weight"].transpose(-2, -1)
+                wu_t = source[f"{prefix}.mlp.up_proj.weight"].transpose(-2, -1)
+                gu_host = stream_weight_torch(wg_t, gu_preset, w3=wu_t)
+            gu_w = ttnn.as_tensor(
+                gu_host,
+                device=mesh_device,
+                dtype=mlp_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                cache_file_name=gu_stem,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+            dn_stem = get_cache_file_name(cache_root, f"{prefix}.mlp.down_proj.{dn_preset.tag}")
+            dn_host = cached_tensor_placeholder(dn_stem, mlp_dtype, ttnn.TILE_LAYOUT)
+            if dn_host is None:
+                wd_t = source[f"{prefix}.mlp.down_proj.weight"].transpose(-2, -1)
+                dn_host = stream_weight_torch(wd_t, dn_preset)
+            dn_w = ttnn.as_tensor(
+                dn_host,
+                device=mesh_device,
+                dtype=mlp_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                cache_file_name=dn_stem,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            mlp_gate = mlp_up = mlp_down = None
+            stream_gu = StreamDecodeMatmul(mesh_device, gu_w, gu_preset, math_fidelity=mlp_fidelity, pad_zero=True)
+            stream_dn = StreamDecodeMatmul(mesh_device, dn_w, dn_preset, math_fidelity=mlp_fidelity, pad_zero=True)
+            unstream_gu = StreamUnstreamer(mesh_device, gu_w, gu_preset)
+            unstream_dn = StreamUnstreamer(mesh_device, dn_w, dn_preset)
+        else:
+            mlp_gate = matmul(f"{prefix}.mlp.gate_proj.weight", mlp_dtype)
+            mlp_up = matmul(f"{prefix}.mlp.up_proj.weight", mlp_dtype)
+            mlp_down = matmul(f"{prefix}.mlp.down_proj.weight", mlp_dtype)
+            stream_gu = stream_dn = unstream_gu = unstream_dn = None
+
         layers.append(
             DFlash2LayerWeights(
                 input_layernorm=norm(f"{prefix}.input_layernorm.weight"),
@@ -146,11 +215,15 @@ def load_dflash2_weights(
                 o_proj=matmul(f"{prefix}.self_attn.o_proj.weight", attention_dtype),
                 q_norm=norm(f"{prefix}.self_attn.q_norm.weight"),
                 k_norm=norm(f"{prefix}.self_attn.k_norm.weight"),
-                mlp_gate=matmul(f"{prefix}.mlp.gate_proj.weight", mlp_dtype),
-                mlp_up=matmul(f"{prefix}.mlp.up_proj.weight", mlp_dtype),
-                mlp_down=matmul(f"{prefix}.mlp.down_proj.weight", mlp_dtype),
+                mlp_gate=mlp_gate,
+                mlp_up=mlp_up,
+                mlp_down=mlp_down,
                 attention_conv=load_conv(f"{prefix}.attention_conv"),
                 mlp_conv=load_conv(f"{prefix}.mlp_conv"),
+                stream_mlp_gate_up=stream_gu,
+                stream_mlp_down=stream_dn,
+                unstream_mlp_gate_up=unstream_gu,
+                unstream_mlp_down=unstream_dn,
             )
         )
 

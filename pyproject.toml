@@ -29,3 +29,4 @@ include = ["muse_glimmer*"]
 
 [tool.setuptools.package-data]
 "muse_glimmer.tt.attention" = ["kernels/*.cpp"]
+"muse_glimmer.tt.fast" = ["kernels/*.cpp", "kernels/*.hpp"]

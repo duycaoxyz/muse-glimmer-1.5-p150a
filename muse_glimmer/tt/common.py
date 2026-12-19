@@ -26,6 +26,7 @@ def create_tt_model(
     kv_cache_dtype=ttnn.bfloat16,
     mlp_bfp8_layers=None,
     mlp_down_bfp8_layers=None,
+    stream_decode: bool = True,
 ):
     if mesh_device.get_num_devices() != 1:
         raise ValueError(f"Muse Glimmer supports one device only, got {mesh_device.get_num_devices()}")
@@ -48,5 +49,6 @@ def create_tt_model(
         kv_cache_dtype=kv_cache_dtype,
         mlp_bfp8_layers=mlp_bfp8_layers,
         mlp_down_bfp8_layers=mlp_down_bfp8_layers,
+        stream_decode=stream_decode,
     )
     return model_args, model, model.tt_kv_cache, state_dict

@@ -5,7 +5,7 @@
 
 import ttnn
 
-from muse_glimmer.tt.matmul_config import decode_1d_program_config
+from muse_glimmer.tt.matmul_config import decode_1d_program_config, prefill_2d_program_config
 
 
 _ATTN_CK_CACHE = {}
@@ -28,11 +28,13 @@ def _attn_compute_config(device):
 
 def _attn_linear(x, weight, *, memory_config=None):
     dev = weight.device()
-    pc = (
-        decode_1d_program_config(dev, int(weight.shape[-2]), int(weight.shape[-1]))
-        if int(x.shape[2]) == ttnn.TILE_SIZE
-        else None
-    )
+    m_dim = int(x.shape[2])
+    k_dim = int(weight.shape[-2])
+    n_dim = int(weight.shape[-1])
+    if m_dim == ttnn.TILE_SIZE:
+        pc = decode_1d_program_config(dev, k_dim, n_dim)
+    else:
+        pc = prefill_2d_program_config(dev, m_dim, k_dim, n_dim, weight.dtype)
     return ttnn.linear(
         x,
         weight,

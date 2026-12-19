@@ -125,6 +125,9 @@ class Engine:
         lm_head_rescore_k: int = 8,
         mlp_bfp8_layers=None,
         mlp_down_bfp8_layers=None,
+        stream_decode: bool = True,
+        spec_min_accept: float = 0.0,
+        spec_backoff_window: int = 8,
     ):
         if mesh_device.get_num_devices() != 1:
             raise ValueError("Muse Glimmer supports exactly one device")
@@ -134,6 +137,9 @@ class Engine:
         self.model_path = str(model_path)
         self.assistant_path = str(assistant_path) if assistant_path else None
         self.use_dflash = bool(use_dflash)
+        self.stream_decode = bool(stream_decode)
+        self.spec_min_accept = float(spec_min_accept)
+        self.spec_backoff_window = max(1, int(spec_backoff_window))
         if trace_mode is None:
             self.trace_mode = "all" if use_trace else "none"
         else:
@@ -155,6 +161,7 @@ class Engine:
             kv_cache_dtype=kv_cache_dtype,
             mlp_bfp8_layers=mlp_bfp8_layers,
             mlp_down_bfp8_layers=mlp_down_bfp8_layers,
+            stream_decode=self.stream_decode,
         )
         decode_page_ids = torch.arange(max_seq_len // KV_PAGE_SIZE, dtype=torch.int32).reshape(1, -1)
         self.decode_page_table = self._to_tt(
@@ -176,8 +183,13 @@ class Engine:
             dtype=ttnn.int32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
+        verify_ids_shape = (
+            (1, 1, 1, PHYSICAL_VERIFY_TOKENS)
+            if self.model.fast_head is not None
+            else (1, 1, PHYSICAL_VERIFY_TOKENS, 1)
+        )
         self._verify_ids = self._to_tt(
-            torch.zeros(1, 1, PHYSICAL_VERIFY_TOKENS, 1, dtype=torch.int32),
+            torch.zeros(*verify_ids_shape, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
@@ -186,6 +198,13 @@ class Engine:
         self._verify_topk_offsets = [start for start, _ in vocab_chunk_ranges(self.model.vocab_size)]
         self._verify_final_hidden = (
             self._to_tt(torch.zeros(1, 1, PHYSICAL_VERIFY_TOKENS, self.model.hidden_size, dtype=torch.bfloat16))
+            if self.lm_head_cpu_rescore
+            else None
+        )
+        # Keep BF16 lm_head.weight (~2.69 GB) resident in host RAM when CPU rescore is active
+        # so top-K rescoring takes ~0.3 ms instead of ~9 ms of disk preads.
+        self._lm_head_weight_cpu = (
+            self.model._state_dict["lm_head.weight"].to(torch.bfloat16).contiguous()
             if self.lm_head_cpu_rescore
             else None
         )
@@ -223,6 +242,8 @@ class Engine:
                 fc_dtype=ttnn.bfloat8_b,
                 safetensors_dir=self.assistant_path,
                 target_lm_head=self.model.lm_head_weight,
+                target_fast_head=self.model.fast_head,
+                stream_decode=self.stream_decode,
             )
             self.anchor_cache = self.drafter.init_anchor_cache()
             self.fixed_anchor_caches = self.drafter.alloc_fixed_anchor_caches(DFLASH_CACHE_CAPACITY)
@@ -499,8 +520,8 @@ class Engine:
         ttnn.deallocate(topk_ids)
         ttnn.deallocate(hidden_proj)
 
-    def _refresh_verify(self, token_ids: torch.Tensor):
-        real_p = self.dflash_config.block_size if self.use_dflash else 1
+    def _refresh_verify(self, token_ids: torch.Tensor, *, force_single: bool = False):
+        real_p = 1 if (force_single or not self.use_dflash) else self.dflash_config.block_size
         if int(token_ids.numel()) != real_p:
             raise ValueError(f"Traced verify requires exactly {real_p} input tokens")
         embeddings = self._normalized_embeddings(token_ids.reshape(1, real_p))
@@ -532,8 +553,10 @@ class Engine:
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
 
-    def _verify_trace_forward(self):
-        real_p = self.dflash_config.block_size if self.use_dflash else 1
+    def _verify_trace_forward(self, *, force_single: bool = False):
+        use_aux = self.use_dflash and not force_single
+        real_p = self.dflash_config.block_size if use_aux else 1
+        use_fast_argmax = self.model.fast_head is not None and not self.lm_head_cpu_rescore
         rope_packed = {}
         for layer_type, (cos_cache, sin_cache) in self.model.rope_caches_2d.items():
             cos = ttnn.unsqueeze_to_4D(
@@ -558,10 +581,11 @@ class Engine:
                 "page_table": self.decode_page_table,
                 "retain_tail": False,
             },
-            return_aux_hidden=self.use_dflash,
+            return_aux_hidden=use_aux,
             return_final_hidden=self.lm_head_cpu_rescore,
+            argmax_ids_out=self._verify_ids if use_fast_argmax else None,
         )
-        if self.use_dflash:
+        if use_aux:
             logits, final_hidden, taps = out
         elif self.lm_head_cpu_rescore:
             logits, final_hidden = out
@@ -582,7 +606,7 @@ class Engine:
             ttnn.deallocate(topk_vals)
             ttnn.deallocate(topk_ids)
             ttnn.deallocate(final_hidden)
-        else:
+        elif not use_fast_argmax:
             logits_rm = ttnn.untilize(logits, use_multicore=True)
             ttnn.deallocate(logits)
             ids = ttnn.argmax(logits_rm, dim=-1, keepdim=True)
@@ -625,13 +649,15 @@ class Engine:
             self._flush_host_copies()
             ttnn.synchronize_device(self.mesh_device)
             if self.trace_mode == "verify":
-                forwards = (("verify", self._verify_trace_forward),)
+                forwards = [("verify", self._verify_trace_forward)]
             else:
-                forwards = (
+                forwards = [
                     ("draft", self._draft_trace_forward),
                     ("verify", self._verify_trace_forward),
                     ("append", self._append_trace_forward),
-                )
+                ]
+            if self.spec_min_accept > 0.0:
+                forwards.append(("verify_1", lambda: self._verify_trace_forward(force_single=True)))
         else:
             empty_verify = torch.zeros(1, dtype=torch.long)
             self._refresh_verify(empty_verify)
@@ -683,7 +709,9 @@ class Engine:
             k_chunk=TOPK_PER_CHUNK,
         )
         unique_ids, inv = torch.unique(cand_ids.reshape(-1), return_inverse=True)
-        if hasattr(self.model._state_dict, "get_tensor_rows"):
+        if self._lm_head_weight_cpu is not None:
+            cand_w = self._lm_head_weight_cpu.index_select(0, unique_ids).float()
+        elif hasattr(self.model._state_dict, "get_tensor_rows"):
             cand_w = self.model._state_dict.get_tensor_rows("lm_head.weight", unique_ids).float()
         else:
             cand_w = self.model._state_dict["lm_head.weight"].index_select(0, unique_ids).float()
@@ -724,6 +752,7 @@ class Engine:
                 processed = token_ids[offset : offset + chunk_len]
                 chunk_ids = torch.tensor(processed, dtype=torch.long).reshape(1, -1)
                 needs_next_token = offset + chunk_len == len(token_ids)
+                use_fast_id = needs_next_token and self.model.fast_head is not None
                 out = self.model(
                     self.model.embed_input_ids(chunk_ids),
                     is_decode=False,
@@ -735,6 +764,7 @@ class Engine:
                     return_aux_hidden=self.use_dflash,
                     last_token_only=needs_next_token,
                     compute_logits=needs_next_token,
+                    argmax_ids_out=self._verify_ids if use_fast_id else None,
                 )
                 if self.use_dflash:
                     logits_tt, _, taps = out
@@ -744,12 +774,13 @@ class Engine:
                 else:
                     logits_tt = out
                 if needs_next_token:
-                    next_token = self._top1_at(logits_tt, 0)
+                    next_token = self._read_ids(self._verify_ids, 1)[0] if use_fast_id else self._top1_at(logits_tt, 0)
                 chunked_tokens += chunk_len
             else:
                 until_aligned = PREFILL_ALIGNMENT - (position % PREFILL_ALIGNMENT)
-                use_wide_pack = (position % PREFILL_ALIGNMENT != 0 and remaining >= until_aligned) or (
-                    position >= PREFILL_CHUNK_SIZE and remaining <= PHYSICAL_VERIFY_TOKENS
+                use_wide_pack = (not self.model.stream_decode) and (
+                    (position % PREFILL_ALIGNMENT != 0 and remaining >= until_aligned)
+                    or (position >= PREFILL_CHUNK_SIZE and remaining <= PHYSICAL_VERIFY_TOKENS)
                 )
                 packed_capacity = PHYSICAL_VERIFY_TOKENS if use_wide_pack else packed_block
                 append_len = min(packed_capacity, remaining, until_aligned)
@@ -757,6 +788,7 @@ class Engine:
                 chunk_ids = torch.tensor(processed, dtype=torch.long)
                 hidden, packed = self._packed_verify_inputs(chunk_ids, position)
                 needs_next_token = offset + append_len == len(token_ids)
+                use_fast_id = needs_next_token and self.model.fast_head is not None
                 out = self.model(
                     hidden,
                     is_decode=True,
@@ -764,6 +796,7 @@ class Engine:
                     return_aux_hidden=self.use_dflash,
                     last_token_only=needs_next_token,
                     compute_logits=needs_next_token,
+                    argmax_ids_out=self._verify_ids if use_fast_id else None,
                 )
                 self.model.commit_decode_tails(append_len)
                 if self.use_dflash:
@@ -774,7 +807,7 @@ class Engine:
                 else:
                     logits_tt = out
                 if needs_next_token:
-                    next_token = self._top1_at(logits_tt, 0)
+                    next_token = self._read_ids(self._verify_ids, 1)[0] if use_fast_id else self._top1_at(logits_tt, 0)
                 self._release_packed_inputs(packed)
                 packed_tokens += append_len
 
@@ -909,6 +942,31 @@ class Engine:
             generated.append(bonus)
             if on_token_ids:
                 on_token_ids(list(generated))
+
+            # Optional prose auto-backoff: if rolling acceptance drops below spec_min_accept,
+            # switch to traced 1-token target-only decode for the remainder of this completion.
+            if (
+                self.spec_min_accept > 0.0
+                and len(accepted_counts) >= self.spec_backoff_window
+                and (sum(accepted_counts[-self.spec_backoff_window :]) / self.spec_backoff_window) < self.spec_min_accept
+            ):
+                while len(generated) < max_new_tokens and generated[-1] not in eos_ids:
+                    verify_ids = torch.tensor([bonus], dtype=torch.long)
+                    self._refresh_verify(verify_ids, force_single=True)
+                    self._flush_host_copies()
+                    if "verify_1" in self._decode_trace_ids:
+                        ttnn.execute_trace(self.mesh_device, self._decode_trace_ids["verify_1"], cq_id=0, blocking=True)
+                    else:
+                        self._verify_trace_forward(force_single=True)
+                    target_top1 = self._read_verify_top1(1)
+                    self._decode_absolute_position += 1
+                    self.cached_token_ids.append(bonus)
+                    bonus = int(target_top1[0])
+                    self.cached_next_token = bonus
+                    generated.append(bonus)
+                    if on_token_ids:
+                        on_token_ids(list(generated))
+                break
 
         generated = generated[:max_new_tokens]
         for index, token in enumerate(generated):
@@ -1265,6 +1323,17 @@ def run_server(args=None):
         help="Re-score top-K target verify candidates in exact BF16 on CPU (pairs with --lm-head-dtype bfp4)",
     )
     parser.add_argument(
+        "--no-stream-decode",
+        action="store_true",
+        help="Disable v4b DRAM-streaming decode kernels (use stock 1D multicast linear + separate softcap/argmax)",
+    )
+    parser.add_argument(
+        "--spec-min-accept",
+        type=float,
+        default=0.0,
+        help="Rolling mean accepted-draft threshold below which DFlash2 falls back to target-only verify (0=disabled)",
+    )
+    parser.add_argument(
         "--trace-mode",
         choices=("all", "verify", "none"),
         default="all",
@@ -1307,6 +1376,8 @@ def run_server(args=None):
         kv_cache_dtype=kv_cache_dtype,
         lm_head_dtype=lm_head_dtype,
         lm_head_cpu_rescore=opts.lm_head_cpu_rescore,
+        stream_decode=not opts.no_stream_decode,
+        spec_min_accept=opts.spec_min_accept,
     )
     if opts.prompt is not None:
         try:

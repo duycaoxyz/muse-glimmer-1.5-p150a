@@ -31,6 +31,8 @@ def main():
     parser.add_argument("--kv-cache-dtype", choices=("bf16", "bfp8"), default="bf16")
     parser.add_argument("--lm-head-dtype", choices=("bfp8", "bfp4"), default="bfp8")
     parser.add_argument("--lm-head-cpu-rescore", action="store_true")
+    parser.add_argument("--no-stream-decode", action="store_true")
+    parser.add_argument("--spec-min-accept", type=float, default=0.0)
     parser.add_argument("--no-dflash", action="store_true")
     parser.add_argument("--trace-mode", choices=("all", "verify", "none"), default="all")
     parser.add_argument("--no-trace", action="store_true")
@@ -55,6 +57,8 @@ def main():
         "kv_cache_dtype": args.kv_cache_dtype,
         "lm_head_dtype": args.lm_head_dtype,
         "lm_head_cpu_rescore": args.lm_head_cpu_rescore,
+        "stream_decode": not args.no_stream_decode,
+        "spec_min_accept": args.spec_min_accept,
         "trace_mode": trace_mode,
         "use_trace": trace_mode != "none",
         "runs": [],
@@ -71,6 +75,8 @@ def main():
             kv_cache_dtype=kv_cache_dtype,
             lm_head_dtype=lm_head_dtype,
             lm_head_cpu_rescore=args.lm_head_cpu_rescore,
+            stream_decode=not args.no_stream_decode,
+            spec_min_accept=args.spec_min_accept,
         )
         load_s = time.perf_counter() - t_load0
         results["load_seconds"] = round(load_s, 2)
