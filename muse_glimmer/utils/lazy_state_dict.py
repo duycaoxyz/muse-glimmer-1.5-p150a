@@ -216,15 +216,24 @@ class LazyStateDict(Mapping[str, torch.Tensor]):
     @staticmethod
     def _dequant_fractional_q4(packed: torch.Tensor, scale: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
         # packed: uint8 [N, K/2] with low_nibble_even_col; scale/offset: fp16 [N, K/G]
+        # Chunk over rows so large matrices (e.g. lm_head [202048, 6656]) stay <3 GB peak RSS.
         n_rows, k_half = packed.shape
         k_cols = k_half * 2
         n_groups = scale.shape[-1]
         group_size = k_cols // n_groups
-        low = (packed & 0x0F).to(torch.float32)
-        high = ((packed >> 4) & 0x0F).to(torch.float32)
-        q = torch.stack((low, high), dim=-1).reshape(n_rows, n_groups, group_size)
-        out = (q + offset.to(torch.float32).unsqueeze(-1)) * scale.to(torch.float32).unsqueeze(-1)
-        return out.reshape(n_rows, k_cols).to(torch.bfloat16)
+        out = torch.empty((n_rows, k_cols), dtype=torch.bfloat16)
+        chunk_rows = 4096
+        for start in range(0, n_rows, chunk_rows):
+            end = min(start + chunk_rows, n_rows)
+            p = packed[start:end]
+            s = scale[start:end].to(torch.float32).unsqueeze(-1)
+            o = offset[start:end].to(torch.float32).unsqueeze(-1)
+            low = (p & 0x0F).to(torch.float32)
+            high = ((p >> 4) & 0x0F).to(torch.float32)
+            q = torch.stack((low, high), dim=-1).reshape(end - start, n_groups, group_size)
+            q.add_(o).mul_(s)
+            out[start:end] = q.reshape(end - start, k_cols).to(torch.bfloat16)
+        return out
 
     def _load_fractional_q4(self, full_key: str) -> torch.Tensor:
         stem = full_key[: -len(".weight")]

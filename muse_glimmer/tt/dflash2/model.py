@@ -516,7 +516,15 @@ class DFlash2Drafter:
             else ttnn.concat(pieces, dim=2)
         )
 
-    def prepare_fixed_anchor_caches(self, dynamic_cache, fixed_caches, *, max_new_tokens: int):
+    def prepare_fixed_anchor_caches(
+        self,
+        dynamic_cache,
+        fixed_caches,
+        *,
+        max_new_tokens: int,
+        rope_cos=None,
+        rope_sin=None,
+    ):
         capacity = int(fixed_caches[0][0].shape[2])
         room = min(max_new_tokens, capacity - self.config.block_size)
         retain = max(0, min(dynamic_cache.cached_length, capacity - self.config.block_size - room))
@@ -540,6 +548,10 @@ class DFlash2Drafter:
                     k_view, v_view = compact_k, compact_v
                 ttnn.fill_cache(fixed_k, k_view, batch_idx=0)
                 ttnn.fill_cache(fixed_v, v_view, batch_idx=0)
+                if rope_cos is not None and rope_sin is not None:
+                    roped_fixed_k = apply_rope(fixed_k, rope_cos, rope_sin)
+                    ttnn.copy(roped_fixed_k, fixed_k)
+                    ttnn.deallocate(roped_fixed_k)
             if compact_k is not None:
                 ttnn.deallocate(compact_k)
                 ttnn.deallocate(compact_v)
@@ -610,12 +622,13 @@ class DFlash2Drafter:
             raise ValueError(f"fixed_propose_forward expects 32-row padded noise tile, got {noise.shape}")
 
         sdpa_pc = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=ttnn.CoreCoord(8, 8),
+            compute_with_storage_grid_size=self.mesh_device.compute_with_storage_grid_size(),
             q_chunk_size=32,
             k_chunk_size=32,
             exp_approx_mode=False,
             max_cores_per_head_batch=16,
         )
+        preroped_cache = fixed_cos is None or fixed_sin is None
         stream = ttnn.clone(noise, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         for layer, (k_cache, v_cache) in enumerate(caches):
             weights = self.weights.layers[layer]
@@ -641,13 +654,15 @@ class DFlash2Drafter:
                 k, weights.k_norm, cfg.rms_norm_eps, with_scale=True, memory_config=ttnn.L1_MEMORY_CONFIG
             )
             q = apply_rope(q, cos_q, sin_q, memory_config=ttnn.L1_MEMORY_CONFIG)
+            if preroped_cache:
+                k = apply_rope(k, cos_q, sin_q, memory_config=ttnn.L1_MEMORY_CONFIG)
             q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             q = ttnn.slice(q, [0, 0, 0, 0], [1, heads, block, head_dim])
             self._write_fixed_kv(k_cache, v_cache, k, v, write_idxs, q_sharded_mem, cfg)
             ttnn.deallocate(k)
             ttnn.deallocate(v)
 
-            roped_k = apply_rope(k_cache, fixed_cos, fixed_sin)
+            roped_k = k_cache if preroped_cache else apply_rope(k_cache, fixed_cos, fixed_sin)
             q_packed = ttnn.reshape(q, (1, 1, heads * block, head_dim))
             q_packed = ttnn.to_layout(q_packed, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(q)
@@ -682,15 +697,19 @@ class DFlash2Drafter:
             for tensor in parts:
                 ttnn.deallocate(tensor)
             ttnn.deallocate(q_packed)
-            ttnn.deallocate(roped_k)
+            if not preroped_cache:
+                ttnn.deallocate(roped_k)
             sdpa = ttnn.reshape(sdpa, (1, heads, block, head_dim))
             attn_out = concat_heads(sdpa, is_decode_mode=False, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(sdpa)
-            attn_out = self._linear(attn_out, weights.o_proj, self._ck, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            # Pad to 32 rows BEFORE o_proj so o_proj hits the 1D 11x10 program config
+            # and feeds directly into attention_conv.finish without a second pad.
             attn_out_pad = ttnn.pad(attn_out, [(0, 0), (0, 0), (0, 32 - block), (0, 0)], value=0.0)
             ttnn.deallocate(attn_out)
-            attn_conv_out = weights.attention_conv.finish(attn_out_pad, attn_dyn)
+            attn_proj = self._linear(attn_out_pad, weights.o_proj, self._ck, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(attn_out_pad)
+            attn_conv_out = weights.attention_conv.finish(attn_proj, attn_dyn)
+            ttnn.deallocate(attn_proj)
             ttnn.deallocate(attn_dyn)
             stream = ttnn.add(residual, attn_conv_out, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(residual)
@@ -759,7 +778,7 @@ class DFlash2Drafter:
         )
         return self.selector.select(scores, candidates, hp_host, anchor_id)
 
-    def fixed_append_forward(self, caches, aux_concat, write_idxs):
+    def fixed_append_forward(self, caches, aux_concat, write_idxs, *, cos_a=None, sin_a=None):
         """Project and append accepted target taps into fixed caches."""
         cfg = self.config
         block = cfg.block_size
@@ -776,6 +795,8 @@ class DFlash2Drafter:
             k = apply_per_head_norm(k, weights.k_norm, cfg.rms_norm_eps, with_scale=True)
             k = ttnn.transpose(k, 1, 2)
             v = ttnn.transpose(v, 1, 2)
+            if cos_a is not None and sin_a is not None:
+                k = apply_rope(k, cos_a, sin_a)
             ttnn.deallocate(kv)
             if q_sharded_mem is None:
                 q_sharded_mem = next(iter(self._q_sharded_mem_cache.values()))

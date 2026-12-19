@@ -28,15 +28,21 @@ def main():
     )
     parser.add_argument("--max-seq-len", type=int, default=65536)
     parser.add_argument("--dflash-mlp-dtype", choices=("bfp4", "bfp8"), default="bfp8")
+    parser.add_argument("--kv-cache-dtype", choices=("bf16", "bfp8"), default="bf16")
+    parser.add_argument("--lm-head-dtype", choices=("bfp8", "bfp4"), default="bfp8")
+    parser.add_argument("--lm-head-cpu-rescore", action="store_true")
     parser.add_argument("--no-dflash", action="store_true")
     parser.add_argument("--trace-mode", choices=("all", "verify", "none"), default="all")
     parser.add_argument("--no-trace", action="store_true")
     parser.add_argument("--use-trace", action="store_true")
+    parser.add_argument("--only", default=None, help="Comma-separated workload names to run")
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
     trace_mode = "none" if args.no_trace else ("all" if args.use_trace else args.trace_mode)
     mlp_dtype = ttnn.bfloat8_b if args.dflash_mlp_dtype == "bfp8" else ttnn.bfloat4_b
+    kv_cache_dtype = ttnn.bfloat8_b if args.kv_cache_dtype == "bfp8" else ttnn.bfloat16
+    lm_head_dtype = ttnn.bfloat4_b if args.lm_head_dtype == "bfp4" else ttnn.bfloat8_b
     t_load0 = time.perf_counter()
     dev = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 1),
@@ -46,6 +52,9 @@ def main():
         "max_seq_len": args.max_seq_len,
         "use_dflash": not args.no_dflash,
         "dflash_mlp_dtype": args.dflash_mlp_dtype,
+        "kv_cache_dtype": args.kv_cache_dtype,
+        "lm_head_dtype": args.lm_head_dtype,
+        "lm_head_cpu_rescore": args.lm_head_cpu_rescore,
         "trace_mode": trace_mode,
         "use_trace": trace_mode != "none",
         "runs": [],
@@ -59,6 +68,9 @@ def main():
             use_dflash=not args.no_dflash,
             dflash_mlp_dtype=mlp_dtype,
             trace_mode=trace_mode,
+            kv_cache_dtype=kv_cache_dtype,
+            lm_head_dtype=lm_head_dtype,
+            lm_head_cpu_rescore=args.lm_head_cpu_rescore,
         )
         load_s = time.perf_counter() - t_load0
         results["load_seconds"] = round(load_s, 2)
@@ -108,7 +120,10 @@ def main():
                 )
             )
 
+        only_set = {x.strip() for x in args.only.split(",") if x.strip()} if args.only else None
         for name, prompt, max_new in workloads:
+            if only_set is not None and name not in only_set:
+                continue
             res = engine.generate(prompt, max_new_tokens=max_new, reasoning_strength="low")
             acc = res.accepted_drafts
             mean_acc = sum(acc) / len(acc) if acc else 0.0

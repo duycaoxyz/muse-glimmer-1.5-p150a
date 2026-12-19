@@ -14,9 +14,10 @@ _SCRATCH_CB = 0
 
 
 def packed_kv_update(k_cache, v_cache, k_new, v_new, position_idx, *, count):
-    """Write consecutive K/V rows directly into the paged BF16 cache without cloning pages."""
-    if k_cache.dtype != ttnn.bfloat16 or k_new.dtype != ttnn.bfloat16:
-        raise ValueError("packed_kv_update supports BF16 caches and inputs only")
+    """Write consecutive K/V rows directly into the paged BF16 or BFP8 cache without cloning pages."""
+    if k_cache.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or k_new.dtype != k_cache.dtype:
+        raise ValueError("packed_kv_update supports matching BF16 or BFP8 caches and inputs only")
+    is_bfp8 = int(k_cache.dtype == ttnn.bfloat8_b)
     num_heads = int(k_cache.shape[1])
     page_size = int(k_cache.shape[2])
     head_dim = int(k_cache.shape[3])
@@ -62,18 +63,19 @@ def packed_kv_update(k_cache, v_cache, k_new, v_new, position_idx, *, count):
             ("grid_end_x", last_core_x),
             ("num_heads", num_heads),
             ("width_tiles", width_tiles),
+            ("is_bfp8", is_bfp8),
         ],
         common_runtime_args=runtime_args,
         config=ttnn.ReaderConfigDescriptor(),
     )
-    tile_bytes = _TILE.get_tile_size(ttnn.bfloat16)
+    tile_bytes = _TILE.get_tile_size(k_cache.dtype)
     scratch = ttnn.CBDescriptor(
-        total_size=tile_bytes,
+        total_size=tile_bytes * (2 if is_bfp8 else 1),
         core_ranges=core_grid,
         format_descriptors=[
             ttnn.CBFormatDescriptor(
                 buffer_index=_SCRATCH_CB,
-                data_format=ttnn.bfloat16,
+                data_format=k_cache.dtype,
                 page_size=tile_bytes,
                 tile=ttnn.TileDescriptor(_TILE),
             )

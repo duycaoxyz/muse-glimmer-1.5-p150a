@@ -205,6 +205,8 @@ class MuseGlimmerModel:
         return_aux_hidden=False,
         last_token_only=False,
         compute_logits=True,
+        apply_softcap=True,
+        return_final_hidden=False,
     ):
         logical_seq_len = int(hidden_states.shape[2])
         if not is_decode and packed is None:
@@ -250,20 +252,30 @@ class MuseGlimmerModel:
             hidden_states.deallocate(True)
             hidden_states = last
         hidden_states = self.norm.forward(hidden_states)
+        final_hidden = ttnn.clone(hidden_states, memory_config=ttnn.DRAM_MEMORY_CONFIG) if return_final_hidden else None
         logits = ttnn.linear(
             hidden_states,
             self.lm_head_weight,
             compute_kernel_config=self.lm_head_compute_kernel_config,
         )
         hidden_states.deallocate(True)
-        logits = ttnn.mul(logits, self.output_multiplier)
-        if self.final_logit_softcapping > 0:
-            cap = self.final_logit_softcapping
-            logits = ttnn.mul(logits, 1.0 / cap)
-            logits = ttnn.tanh(logits)
-            logits = ttnn.mul(logits, cap)
+        if apply_softcap:
+            if self.final_logit_softcapping > 0:
+                cap = self.final_logit_softcapping
+                scaled = ttnn.mul(logits, self.output_multiplier / cap)
+                ttnn.deallocate(logits)
+                t = ttnn.tanh(scaled)
+                ttnn.deallocate(scaled)
+                logits = ttnn.mul(t, cap)
+                ttnn.deallocate(t)
+            else:
+                scaled = ttnn.mul(logits, self.output_multiplier)
+                ttnn.deallocate(logits)
+                logits = scaled
         if return_aux_hidden:
-            return logits, None, [taps[layer_idx] for layer_idx in self._aux_tap_layers]
+            return logits, final_hidden, [taps[layer_idx] for layer_idx in self._aux_tap_layers]
+        if return_final_hidden:
+            return logits, final_hidden
         return logits
 
     def _embedding_rows(self, input_ids):

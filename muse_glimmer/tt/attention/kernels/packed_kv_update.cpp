@@ -12,11 +12,13 @@ void kernel_main() {
     constexpr uint32_t grid_end_x = get_named_compile_time_arg_val("grid_end_x");
     constexpr uint32_t num_heads = get_named_compile_time_arg_val("num_heads");
     constexpr uint32_t width_tiles = get_named_compile_time_arg_val("width_tiles");
+    constexpr uint32_t is_bfp8 = get_named_compile_time_arg_val("is_bfp8");
     constexpr uint32_t tile_width = 32;
     constexpr uint32_t tile_height = 32;
     constexpr uint32_t face_width = 16;
     constexpr uint32_t face_height = 16;
-    constexpr uint32_t bytes_per_element = 2;
+    constexpr uint32_t bytes_per_element = is_bfp8 ? 1 : 2;
+    constexpr uint32_t exp_section_bytes = is_bfp8 ? 64 : 0;
     constexpr uint32_t face_bytes = face_width * face_height * bytes_per_element;
     constexpr uint32_t face_line_bytes = face_width * bytes_per_element;
     constexpr uint32_t cache_page_rows = 64;
@@ -57,10 +59,22 @@ void kernel_main() {
     const uint32_t source_tile = head * width_tiles + width_tile;
 
     auto copy_rows = [&](const auto& source, const auto& cache) {
-        cb_reserve_back(scratch_cb, 1);
+        cb_reserve_back(scratch_cb, is_bfp8 ? 2 : 1);
         const uint32_t scratch = get_write_ptr(scratch_cb);
+        const uint32_t exp_buf = scratch + 1088;
         noc_async_read_page(source_tile, source, scratch);
         noc_async_read_barrier();
+
+        uint32_t active_exp_tile = 0xffffffffu;
+        auto flush_exp = [&]() {
+            if constexpr (is_bfp8 != 0) {
+                if (active_exp_tile != 0xffffffffu) {
+                    noc_async_write(exp_buf, cache.get_noc_addr(active_exp_tile, 0), 64);
+                    noc_async_write_barrier();
+                    active_exp_tile = 0xffffffffu;
+                }
+            }
+        };
 
         for (uint32_t source_row = 0; source_row < count; ++source_row) {
             const uint32_t absolute_row = first_page * cache_page_rows + page_offset + source_row;
@@ -71,25 +85,43 @@ void kernel_main() {
                     width_tiles +
                 width_tile;
 
+            if constexpr (is_bfp8 != 0) {
+                if (cache_tile != active_exp_tile) {
+                    flush_exp();
+                    noc_async_read(cache.get_noc_addr(cache_tile, 0), exp_buf, 64);
+                    noc_async_read_barrier();
+                    active_exp_tile = cache_tile;
+                }
+            }
+
             const uint32_t source_face_y = source_row / face_height;
             const uint32_t source_line = source_row % face_height;
             const uint32_t dest_tile_row = row_in_page % tile_height;
             const uint32_t dest_face_y = dest_tile_row / face_height;
             const uint32_t dest_line = dest_tile_row % face_height;
             for (uint32_t face_x = 0; face_x < 2; ++face_x) {
+                const uint32_t source_face = source_face_y * 2 + face_x;
+                const uint32_t dest_face = dest_face_y * 2 + face_x;
+                if constexpr (is_bfp8 != 0) {
+                    const uint32_t source_exp_offset = source_face * face_height + source_line;
+                    const uint32_t dest_exp_offset = dest_face * face_height + dest_line;
+                    reinterpret_cast<volatile tt_l1_ptr uint8_t*>(exp_buf)[dest_exp_offset] =
+                        reinterpret_cast<volatile tt_l1_ptr uint8_t*>(scratch)[source_exp_offset];
+                }
                 const uint32_t source_offset =
-                    (source_face_y * 2 + face_x) * face_bytes + source_line * face_line_bytes;
+                    exp_section_bytes + source_face * face_bytes + source_line * face_line_bytes;
                 const uint32_t dest_offset =
-                    (dest_face_y * 2 + face_x) * face_bytes + dest_line * face_line_bytes;
+                    exp_section_bytes + dest_face * face_bytes + dest_line * face_line_bytes;
                 noc_async_write(
                     scratch + source_offset,
                     cache.get_noc_addr(cache_tile, dest_offset),
                     face_line_bytes);
             }
         }
+        flush_exp();
         noc_async_write_barrier();
-        cb_push_back(scratch_cb, 1);
-        cb_pop_front(scratch_cb, 1);
+        cb_push_back(scratch_cb, is_bfp8 ? 2 : 1);
+        cb_pop_front(scratch_cb, is_bfp8 ? 2 : 1);
     };
 
     copy_rows(k_new, k_cache);

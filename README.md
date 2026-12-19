@@ -6,30 +6,31 @@ This package installs directly on top of the PyPI `ttnn==0.84.0` wheel with no `
 
 ## Highlights
 
-- **Single-chip 32 GB fit up to 128K context:** Target weights (`~17.0 GB`) plus 5-layer DFlash2 weights (`2.7 GB` BFP8 MLP or `1.8 GB` BFP4 MLP) fit on one `p150a` with room for 64K to 128K paged BF16 KV cache.
+- **Single-chip 32 GB fit up to 256K context:** Target weights (`~17.0 GB`) plus 5-layer DFlash2 weights (`2.7 GB` BFP8 MLP or `1.8 GB` BFP4 MLP) fit on one `p150a` with 64K-128K paged `BF16` KV cache or up to **256K** paged `BFP8` KV cache (`--kv-cache-dtype bfp8`).
 - **Lossless greedy speculative decoding:** Verified 100% token-for-token exact greedy match between target-only (`--no-dflash`) and native 16-token block DFlash2 on the full 52-layer model.
 - **Single-device DFlash2 de-sharding:** De-sharded from 4-chip tensor parallelism (`tenstorrent/tt-metal#68277`) with single-chip dynamic causal convolutions, 4-chunk tile-aligned device Top-K over the 202,048 vocabulary (avoiding `uint16` index overflow above 65,535), logit scaling + softcapping (`20.0`), and CPU `HostCandidateSelector` (keeping the 200 MB bigram codebooks off device DRAM).
-- **Standalone packed KV kernel:** Compiles [packed_kv_update.cpp](muse_glimmer/tt/attention/kernels/packed_kv_update.cpp) via `ttnn.KernelDescriptor` with zero external repository dependencies.
+- **Standalone BF16 & BFP8 packed KV kernel:** Compiles [packed_kv_update.cpp](muse_glimmer/tt/attention/kernels/packed_kv_update.cpp) via `ttnn.KernelDescriptor` with zero external repository dependencies (64-byte aligned exponent RMW for `BFP8`).
+- **Matched INT4 target + INT4 assistant & VRAM-saving LM head:** Chunked `fractional_q4` loader (<3 GB peak RAM) supports Meta's `Muse-Glimmer-1.5-30B-INT4` + `INT4-assistant` pair, and `--lm-head-dtype bfp4 --lm-head-cpu-rescore` frees ~720 MB DRAM while keeping exact BF16 greedy argmax.
 - **Muse Glimmer 1.5 chat template & tools:** Supports `reasoning_effort` (`low`, `medium`, `high`, `xhigh`), `cutoff_date`, streaming reasoning + content deltas, and ATEM function calling.
 
 ## Measured Benchmarks (1x Blackhole p150a, 32 GB)
 
-Measured on one `p150a` (TB5/USB4, firmware `19.17.1.0`, `tt-kmd 2.13.1`, PyPI `ttnn 0.84.0`, `transformers 5.27.1`, greedy decoding, `reasoning_effort="low"`, `--trace-mode all`, `1D 11x10` matmul configs, `HiFi2` target RMSNorm).
+Measured on one `p150a` (TB5/USB4, firmware `19.17.1.0`, `tt-kmd 2.13.1`, PyPI `ttnn 0.84.0`, `transformers 5.27.1`, greedy decoding, `reasoning_effort="low"`, `--trace-mode all`, `1D 11x10` matmul configs, `LoFi` BFP4 target MLP, `HiFi2` target RMSNorm).
 
-### Decode Throughput & Speedup (v2)
+### Decode Throughput & Speedup (v3)
 
-| Workload | Prompt / Out | Path A: Target-Only (`--no-dflash`) | Path B: DFlash2 `BFP8` MLP (default) | Path B: DFlash2 `BFP4` MLP | Speedup vs Target-Only |
+| Workload | Prompt / Out | Path A: Target-Only (`--no-dflash`) | Path B (v2 BF16 target + DFlash2) | Path B (v3 INT4 target + INT4-assistant) | Speedup vs Target-Only |
 |---|---:|---:|---:|---:|---:|
-| Short math (`17 * 23`) | 155 / 35 | 13.62 tok/s | **42.90 tok/s** (3.38/15 acc) | n/a | **3.15x** |
-| Structured code (Python LRU) | 168 / 256 | 13.62 tok/s | **24.65 tok/s** (1.45/15 acc) | 23.77 tok/s (1.34/15 acc) | **1.81x** |
-| Technical prose (Blackhole) | 171 / 256 | 13.62 tok/s | 19.94 tok/s (0.98/15 acc) | **21.04 tok/s** (1.06/15 acc) | **1.54x** |
-| Repetitive text (10x sentence) | 159 / 168 | 13.66 tok/s | **84.16 tok/s** (7.35/15 acc) | 78.09 tok/s (6.64/15 acc) | **6.16x** |
-| Long context 16K needle | 15,461 / 86 | n/a | 25.40 tok/s (2.07/15 acc) | **26.81 tok/s** (2.19/15 acc) | ~2.0x |
-| Long context 64K needle | 64,759 / 64 | n/a | 26.86 tok/s (3.86/15 acc) | **29.29 tok/s** (4.23/15 acc) | ~2.2x |
+| Structured code (Python LRU) | 168 / 256 | 13.62 tok/s | 24.65 tok/s (1.45/15 acc) | **28.60-28.70 tok/s** (1.90/15 acc) | **2.11x** |
+| Technical prose (Blackhole) | 171 / 256 | 13.62 tok/s | 19.94 tok/s (0.98/15 acc) | **21.13-21.18 tok/s** (1.14/15 acc) | **1.55x** |
+| Repetitive text (10x sentence) | 159 / 168 | 13.66 tok/s | **84.16 tok/s** (7.35/15 acc) | 71.16-76.83 tok/s (6.22-6.83/15 acc) | **5.2-6.16x** |
+| Long context 16K needle (`BF16` / `BFP8` KV) | 15,461 / 105 | n/a | 25.40 tok/s (2.07/15 acc) | **26.14 / 28.98 tok/s** (2.18 / 2.57/15 acc) | **~2.1x** |
+| Long context 64K needle | 64,759 / 64 | n/a | 26.86 tok/s (3.86/15 acc) | **34.09 tok/s** (5.18/15 acc) | **~2.5x** |
 
-- **Warm prefill throughput (chunk size 2048):** `1,996.6 tok/s` at 15.5K prompt tokens and `1,819.7 tok/s` at 64.8K prompt tokens.
-- **Steady-state per-cycle breakdown (DFlash2 traced):** `20.8 ms` draft + `0.72 ms` host readback & bigram selector + `73.8 ms` 52-layer target verify (16 tokens) + `0.22 ms` verify readback + `3.8 ms` anchor KV append = **`99.3 ms` per speculative cycle** (down from `127.3 ms` in v1).
-- **128K context (`--max-seq-len 131072`):** Both `BFP8` and `BFP4` fit and run in 32 GB DRAM because only 13 of 52 layers use full attention (`13 KB/token` BF16 KV = `~1.7 GB` at 128K; the other 39 layers use 1,024-token sliding windows).
+- **Warm prefill throughput (chunk size 2048, `LoFi` BFP4 MLP):** **`2,131.7 tok/s`** at 15.5K prompt tokens (`+6.8%` vs v2) and **`2,020.1 tok/s`** at 64.8K prompt tokens (`+11.0%` vs v2; `-3.53 s`).
+- **256K native context (`--max-seq-len 262144 --kv-cache-dtype bfp8`):** Verified end-to-end on one 32 GB `p150a` (`24.89 tok/s` on `short_code_256`, zero hangs) because only 13 of 52 layers use full attention (`~6.5 KB/token` in `BFP8` KV = `~1.7 GB` at 256K; the other 39 layers use 1,024-token sliding windows).
+- **128K context (`--max-seq-len 131072`):** Fits with either `BF16` or `BFP8` paged KV cache.
+- **BFP4 LM head + CPU BF16 top-K re-score (`--lm-head-dtype bfp4 --lm-head-cpu-rescore`):** Cuts device LM head latency by `~2.3 ms/cycle` and frees `~720 MB` DRAM while matching `BFP8` greedy output character-for-character (opt-in for VRAM-constrained runs; `BFP8` stays the fast default).
 
 ### Parity & Accuracy Verification
 
@@ -47,9 +48,9 @@ Measured on one `p150a` (TB5/USB4, firmware `19.17.1.0`, `tt-kmd 2.13.1`, PyPI `
 
 - **Target model (`Muse-Glimmer-1.5-30B`, 52 layers, `H=6656`, `V=202048`):**
   - Attention QKV/O/gate projections & `lm_head`: `BFP8`
-  - SwiGLU MLPs: `BFP4`
+  - SwiGLU MLPs: `BFP4` (`MathFidelity.LoFi`, `packer_l1_acc=True`)
   - Layer norms: `BF16` TILE `[1, 1, 1, H]`
-  - Paged KV cache: `BF16` (`page_size = 64`)
+  - Paged KV cache: `BF16` (default) or `BFP8` (`--kv-cache-dtype bfp8`, `page_size = 64`)
   - Tensor cache on disk: `~17 GB` (reloads in `~28–32 s`)
 - **DFlash2 drafter (`Muse-Glimmer-1.5-30B-assistant`, 5 layers, `block_size = 16`, `top_k = 16`):**
   - `fc`, attention QKV/O, dynamic conv projections: `BFP8` (`HiFi2 + fp32_dest_acc_en=True`)

@@ -111,13 +111,15 @@ def prefill_forward(
         return apply_output_projection(output, weights, hidden_states), None
     cache_k, cache_v = kv_cache
     if k.dtype != cache_k.dtype:
-        old_k, old_v = k, v
-        k = ttnn.typecast(k, cache_k.dtype)
-        v = ttnn.typecast(v, cache_v.dtype)
-        old_k.deallocate(True)
-        old_v.deallocate(True)
-    _paged_fill(cache_k, k, page_table, chunk_start, logical_length)
-    _paged_fill(cache_v, v, page_table, chunk_start, logical_length)
+        k_fill = ttnn.typecast(k, cache_k.dtype)
+        v_fill = ttnn.typecast(v, cache_v.dtype)
+        _paged_fill(cache_k, k_fill, page_table, chunk_start, logical_length)
+        _paged_fill(cache_v, v_fill, page_table, chunk_start, logical_length)
+        k_fill.deallocate(True)
+        v_fill.deallocate(True)
+    else:
+        _paged_fill(cache_k, k, page_table, chunk_start, logical_length)
+        _paged_fill(cache_v, v, page_table, chunk_start, logical_length)
 
     next_tail = None
     if config.is_sliding:

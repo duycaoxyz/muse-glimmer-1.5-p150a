@@ -29,6 +29,7 @@ from muse_glimmer.server.protocol import (
 from muse_glimmer.tt.common import DEFAULT_MODEL_PATH, create_tt_model
 from muse_glimmer.tt.dflash2 import DFlash2Config, DFlash2Drafter
 from muse_glimmer.tt.dflash2.rope import build_rope_cache
+from muse_glimmer.tt.dflash2.topk import TOPK_PER_CHUNK, device_chunked_topk, merge_chunked_topk, vocab_chunk_ranges
 from transformers import AutoTokenizer, GenerationConfig
 
 
@@ -118,6 +119,10 @@ class Engine:
         dflash_mlp_dtype=ttnn.bfloat8_b,
         use_trace: bool = False,
         trace_mode: str | None = None,
+        kv_cache_dtype=ttnn.bfloat16,
+        lm_head_dtype=ttnn.bfloat8_b,
+        lm_head_cpu_rescore: bool = False,
+        lm_head_rescore_k: int = 8,
         mlp_bfp8_layers=None,
         mlp_down_bfp8_layers=None,
     ):
@@ -146,6 +151,8 @@ class Engine:
             mesh_device,
             max_seq_len=max_seq_len,
             model_path=self.model_path,
+            lm_head_dtype=lm_head_dtype,
+            kv_cache_dtype=kv_cache_dtype,
             mlp_bfp8_layers=mlp_bfp8_layers,
             mlp_down_bfp8_layers=mlp_down_bfp8_layers,
         )
@@ -174,6 +181,16 @@ class Engine:
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
+        self.lm_head_cpu_rescore = bool(lm_head_cpu_rescore)
+        self.lm_head_rescore_k = int(lm_head_rescore_k)
+        self._verify_topk_offsets = [start for start, _ in vocab_chunk_ranges(self.model.vocab_size)]
+        self._verify_final_hidden = (
+            self._to_tt(torch.zeros(1, 1, PHYSICAL_VERIFY_TOKENS, self.model.hidden_size, dtype=torch.bfloat16))
+            if self.lm_head_cpu_rescore
+            else None
+        )
+        self._verify_topk_vals = None
+        self._verify_topk_ids = None
 
         self.dflash_config: DFlash2Config | None = None
         self.drafter: DFlash2Drafter | None = None
@@ -542,18 +559,36 @@ class Engine:
                 "retain_tail": False,
             },
             return_aux_hidden=self.use_dflash,
+            return_final_hidden=self.lm_head_cpu_rescore,
         )
         if self.use_dflash:
-            logits, _, taps = out
+            logits, final_hidden, taps = out
+        elif self.lm_head_cpu_rescore:
+            logits, final_hidden = out
+            taps = ()
         else:
             logits = out
+            final_hidden = None
             taps = ()
-        logits_rm = ttnn.untilize(logits, use_multicore=True)
-        ttnn.deallocate(logits)
-        ids = ttnn.argmax(logits_rm, dim=-1, keepdim=True)
-        ttnn.deallocate(logits_rm)
-        ttnn.assign(ids, self._verify_ids)
-        ttnn.deallocate(ids)
+        if self.lm_head_cpu_rescore:
+            topk_vals, topk_ids, _ = device_chunked_topk(logits, self.model.vocab_size)
+            ttnn.deallocate(logits)
+            if self._verify_topk_vals is None:
+                self._verify_topk_vals = ttnn.clone(topk_vals, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                self._verify_topk_ids = ttnn.clone(topk_ids, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.copy(topk_vals, self._verify_topk_vals)
+            ttnn.copy(topk_ids, self._verify_topk_ids)
+            ttnn.copy(final_hidden, self._verify_final_hidden)
+            ttnn.deallocate(topk_vals)
+            ttnn.deallocate(topk_ids)
+            ttnn.deallocate(final_hidden)
+        else:
+            logits_rm = ttnn.untilize(logits, use_multicore=True)
+            ttnn.deallocate(logits)
+            ids = ttnn.argmax(logits_rm, dim=-1, keepdim=True)
+            ttnn.deallocate(logits_rm)
+            ttnn.assign(ids, self._verify_ids)
+            ttnn.deallocate(ids)
         for tap, destination in zip(taps, self._verify_taps):
             ttnn.assign(tap, destination)
             ttnn.deallocate(tap)
@@ -562,15 +597,14 @@ class Engine:
             ttnn.deallocate(sin)
 
     def _append_trace_forward(self):
-        count = self.dflash_config.block_size
-        sliced = [
-            ttnn.slice(tap, [0, 0, 0, 0], [1, 1, count, self.model.hidden_size])
-            for tap in self._verify_taps
-        ]
-        combined = ttnn.concat(sliced, dim=3)
-        self.drafter.fixed_append_forward(self.fixed_anchor_caches, combined, self._anchor_write_idxs)
-        for tensor in sliced:
-            ttnn.deallocate(tensor)
+        # Keep all 32 rows so DFlash2 fc (33280->6656) and kv_proj hit the 1D 11x10
+        # matmul program config; fixed_append_forward slices rows 0..block-1 for KV write.
+        combined = ttnn.concat(list(self._verify_taps), dim=3)
+        self.drafter.fixed_append_forward(
+            self.fixed_anchor_caches,
+            combined,
+            self._anchor_write_idxs,
+        )
         ttnn.deallocate(combined)
 
     def _capture_decode_traces(self):
@@ -632,6 +666,32 @@ class Engine:
     def _read_ids(self, tensor, count: int) -> list[int]:
         host = ttnn.to_torch(tensor)
         return host.reshape(-1)[:count].to(torch.int64).tolist()
+
+    def _read_verify_top1(self, count: int) -> list[int]:
+        if not self.lm_head_cpu_rescore:
+            return self._read_ids(self._verify_ids, count)
+        # Read BF16 tensors before UINT16 top-k indices (Blackhole ttnn 0.84.0 readback rule).
+        hidden_host = ttnn.to_torch(self._verify_final_hidden)[0, 0, :count].float()
+        vals_host = ttnn.to_torch(self._verify_topk_vals)[0, 0, :count]
+        ids_host = ttnn.to_torch(self._verify_topk_ids)[0, 0, :count]
+        _, cand_ids = merge_chunked_topk(
+            vals_host,
+            ids_host,
+            self._verify_topk_offsets,
+            vocab_size=self.model.vocab_size,
+            k=self.lm_head_rescore_k,
+            k_chunk=TOPK_PER_CHUNK,
+        )
+        unique_ids, inv = torch.unique(cand_ids.reshape(-1), return_inverse=True)
+        if hasattr(self.model._state_dict, "get_tensor_rows"):
+            cand_w = self.model._state_dict.get_tensor_rows("lm_head.weight", unique_ids).float()
+        else:
+            cand_w = self.model._state_dict["lm_head.weight"].index_select(0, unique_ids).float()
+        inv_2d = inv.reshape(count, self.lm_head_rescore_k)
+        row_w = cand_w[inv_2d]  # [count, K, H]
+        scores = torch.einsum("bh,bkh->bk", hidden_host, row_w)
+        best_idx = scores.argmax(dim=-1)
+        return cand_ids.gather(-1, best_idx.unsqueeze(-1)).squeeze(-1).tolist()
 
     def _append_fixed_anchors(self, committed_count: int):
         for position, destination in enumerate(self._anchor_write_idxs):
@@ -746,7 +806,7 @@ class Engine:
                 ttnn.execute_trace(self.mesh_device, self._decode_trace_ids["verify"], cq_id=0, blocking=True)
             else:
                 self._verify_trace_forward()
-            target_top1 = self._read_ids(self._verify_ids, 1)
+            target_top1 = self._read_verify_top1(1)
             self._decode_absolute_position += 1
             self.cached_token_ids.append(bonus)
             bonus = int(target_top1[0])
@@ -817,7 +877,7 @@ class Engine:
             stage_end("verify", verify_started)
 
             readback_started = stage_start()
-            target_top1 = self._read_ids(self._verify_ids, self.dflash_config.block_size)
+            target_top1 = self._read_verify_top1(self.dflash_config.block_size)
             stage_end("readback", readback_started)
 
             matches = 0
@@ -1188,6 +1248,23 @@ def run_server(args=None):
     )
     parser.add_argument("--max-seq-len", type=int, default=8192)
     parser.add_argument(
+        "--kv-cache-dtype",
+        choices=("bf16", "bfp8"),
+        default="bf16",
+        help="Target paged KV cache precision (bfp8 halves KV VRAM & long-context KV bandwidth)",
+    )
+    parser.add_argument(
+        "--lm-head-dtype",
+        choices=("bfp8", "bfp4"),
+        default="bfp8",
+        help="Target & DFlash2 LM head weight precision on device",
+    )
+    parser.add_argument(
+        "--lm-head-cpu-rescore",
+        action="store_true",
+        help="Re-score top-K target verify candidates in exact BF16 on CPU (pairs with --lm-head-dtype bfp4)",
+    )
+    parser.add_argument(
         "--trace-mode",
         choices=("all", "verify", "none"),
         default="all",
@@ -1212,6 +1289,8 @@ def run_server(args=None):
 
     trace_mode = "none" if opts.no_trace else ("all" if opts.use_trace else opts.trace_mode)
     dflash_mlp_dtype = ttnn.bfloat8_b if opts.dflash_mlp_dtype == "bfp8" else ttnn.bfloat4_b
+    kv_cache_dtype = ttnn.bfloat8_b if opts.kv_cache_dtype == "bfp8" else ttnn.bfloat16
+    lm_head_dtype = ttnn.bfloat4_b if opts.lm_head_dtype == "bfp4" else ttnn.bfloat8_b
     mesh_device = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 1),
         trace_region_size=opts.trace_region_size if trace_mode != "none" else 0,
@@ -1225,6 +1304,9 @@ def run_server(args=None):
         use_dflash=not opts.no_dflash,
         dflash_mlp_dtype=dflash_mlp_dtype,
         trace_mode=trace_mode,
+        kv_cache_dtype=kv_cache_dtype,
+        lm_head_dtype=lm_head_dtype,
+        lm_head_cpu_rescore=opts.lm_head_cpu_rescore,
     )
     if opts.prompt is not None:
         try:
