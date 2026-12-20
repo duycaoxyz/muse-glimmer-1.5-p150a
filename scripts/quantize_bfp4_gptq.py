@@ -528,11 +528,17 @@ Tool call example:
 ]
 
 
-def build_calibration_chunks(tokenizer, *, num_chunks: int = 4, chunk_len: int = 2048) -> list[torch.Tensor]:
-    """Build `num_chunks` distinct `chunk_len`-token sequences (~40% code, ~30% systems/math, ~30% prose/chat).
+def build_calibration_chunks(
+    tokenizer,
+    *,
+    num_chunks: int = 8,
+    chunk_len: int = 2048,
+    calib_dir: Path | None = None,
+) -> list[torch.Tensor]:
+    """Build `num_chunks` distinct `chunk_len`-token sequences (~35% prose, ~35% chat/Q&A, ~30% code).
 
-    Pulls non-repetitive real Python/C++ source code from the repo + Python stdlib alongside
-    technical/math/prose/chat samples so H = X^T X is full rank (8192 > 6656).
+    Uses WikiText-2 + UltraChat SFT text files from `calib_dir` when present alongside real
+    Python/C++/Rust/SQL code so H = X^T X is full rank and balanced across prose, chat, and code.
     """
     import inspect
     import asyncio, collections, dataclasses, heapq, http.client, json as _json, pathlib, re, sqlite3, statistics
@@ -553,36 +559,38 @@ def build_calibration_chunks(tokenizer, *, num_chunks: int = 4, chunk_len: int =
         except Exception:
             pass
 
-    prose_texts: list[str] = list(CALIBRATION_SAMPLES)
-    for doc_path in sorted(repo_root.glob("*.md")):
-        try:
-            prose_texts.append(doc_path.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    # Add rich technical/math/chat/tool-use passages from transformers docs if available
-    try:
-        import transformers
-        t_root = Path(transformers.__file__).resolve().parent
-        for p in sorted((t_root / "generation").glob("*.py"))[:4]:
-            txt = p.read_text(encoding="utf-8")
-            # Extract docstrings / comments + code
-            prose_texts.append(txt[:10000])
-    except Exception:
-        pass
+    wt_texts: list[str] = []
+    chat_texts: list[str] = []
+    if calib_dir is not None:
+        wt_file = Path(calib_dir) / "wikitext2_train.txt"
+        uc_file = Path(calib_dir) / "ultrachat_sft.txt"
+        if wt_file.is_file():
+            wt_texts.append(wt_file.read_text(encoding="utf-8"))
+        if uc_file.is_file():
+            chat_texts.append(uc_file.read_text(encoding="utf-8"))
 
-    # Interleave code (~50%) and prose/math/chat (~50%) across chunks so every chunk is multi-domain
-    code_ids: list[int] = []
-    for txt in code_texts:
-        code_ids.extend(tokenizer.encode(txt, add_special_tokens=False))
-        if len(code_ids) >= num_chunks * chunk_len:
-            break
-    prose_ids: list[int] = []
-    for txt in prose_texts:
-        prose_ids.extend(tokenizer.encode(txt, add_special_tokens=False))
-        if len(prose_ids) >= num_chunks * chunk_len:
-            break
+    prose_texts: list[str] = list(wt_texts) + list(CALIBRATION_SAMPLES)
+    if not wt_texts:
+        for doc_path in sorted(repo_root.glob("*.md")):
+            try:
+                prose_texts.append(doc_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
 
-    # Wrap if needed (only if corpus shorter than target)
+    target_per_pool = num_chunks * chunk_len
+
+    def _encode_pool(texts: list[str]) -> list[int]:
+        ids: list[int] = []
+        for txt in texts:
+            ids.extend(tokenizer.encode(txt, add_special_tokens=False))
+            if len(ids) >= target_per_pool:
+                break
+        return ids
+
+    code_ids = _encode_pool(code_texts)
+    prose_ids = _encode_pool(prose_texts)
+    chat_ids = _encode_pool(chat_texts) if chat_texts else prose_ids
+
     def take(pool: list[int], start: int, count: int) -> list[int]:
         out = []
         n = len(pool)
@@ -594,11 +602,23 @@ def build_calibration_chunks(tokenizer, *, num_chunks: int = 4, chunk_len: int =
 
     bos = [tokenizer.bos_token_id] if tokenizer.bos_token_id is not None else []
     chunks = []
-    half = chunk_len // 2
-    for c in range(num_chunks):
-        # Mix half code + half prose/math/chat in each 2048-token chunk
-        seq = (bos + take(code_ids, c * half, half) + take(prose_ids, c * half, chunk_len - half))[:chunk_len]
-        chunks.append(torch.tensor(seq, dtype=torch.long).reshape(1, chunk_len))
+    if chat_texts:
+        n_prose = int(chunk_len * 0.35)
+        n_chat = int(chunk_len * 0.35)
+        n_code = chunk_len - n_prose - n_chat
+        for c in range(num_chunks):
+            seq = (
+                bos
+                + take(prose_ids, c * n_prose, n_prose)
+                + take(chat_ids, c * n_chat, n_chat)
+                + take(code_ids, c * n_code, n_code)
+            )[:chunk_len]
+            chunks.append(torch.tensor(seq, dtype=torch.long).reshape(1, chunk_len))
+    else:
+        half = chunk_len // 2
+        for c in range(num_chunks):
+            seq = (bos + take(code_ids, c * half, half) + take(prose_ids, c * half, chunk_len - half))[:chunk_len]
+            chunks.append(torch.tensor(seq, dtype=torch.long).reshape(1, chunk_len))
     return chunks
 
 
@@ -676,12 +696,27 @@ def _quantize_dflash2_assistant(
     assistant_path: Path,
     out_dir: Path,
     tap_hiddens_cpu: dict[int, list[torch.Tensor]],
+    calib_chunks: list[torch.Tensor],
+    target_state_dict,
+    target_rms_eps: float,
     *,
-    damp: float = 0.05,
-    down_groups: int = 4,
+    damp: float = 0.15,
+    o_damp: float = 0.12,
+    down_damp: float = 0.25,
+    down_groups: int = 2,
     num_threads: int = 12,
 ):
-    """Quantize 5-layer DFlash2 BF16 assistant (fc, attn, MLP) onto bfloat4_b using quantized target taps."""
+    """Quantize 5-layer DFlash2 BF16 assistant onto bfloat4_b using EXACT masked-block DFlash2 forward.
+
+    Runs real DFlash2 cross-attention, mask_token_id embeddings, attention_conv.prepare/finish,
+    and mlp_conv.prepare/finish on sliding (ctx=48, block=16) windows carved from the calibration
+    chunks so every projection (fc, q/k/v/o, gate/up/down) receives its true inference activations.
+    """
+    from muse_glimmer.reference.dflash2 import (
+        _grouped_dynamic_convolve,
+        rope_cos_sin,
+        rotate_half,
+    )
     from muse_glimmer.tt.dflash2.config import DFlash2Config
     from muse_glimmer.utils.lazy_state_dict import LazyStateDict
 
@@ -701,13 +736,13 @@ def _quantize_dflash2_assistant(
         all_keys = list(sd.keys())
         out_tensors: dict[str, torch.Tensor] = {}
 
-        # Concatenate target tap hidden states: [N_tok, 5 * H]
+        # 1. Quantize fc.weight on all concatenated target tap hidden states: [N_tok, 5 * H]
         num_chunks = len(next(iter(tap_hiddens_cpu.values())))
         aux_chunks = [
             torch.cat([tap_hiddens_cpu[l_idx][c][0, 0] for l_idx in cfg.target_layer_ids], dim=-1)
             for c in range(num_chunks)
         ]
-        x_fc = torch.cat(aux_chunks, dim=0)  # [N_tok, 33280]
+        x_fc = torch.cat(aux_chunks, dim=0)
         print(f"[dflash2] Quantizing fc {tuple(sd['fc.weight'].shape)} on {x_fc.shape[0]} target tap tokens...", flush=True)
         q_fc = gptq_search_blockdiag(
             sd["fc.weight"].float(),
@@ -719,100 +754,227 @@ def _quantize_dflash2_assistant(
         )
         q_fc_bf16 = q_fc.to(torch.bfloat16).contiguous()
         out_tensors["fc.weight"] = q_fc_bf16
+        del x_fc, q_fc
 
-        # Project taps through quantized fc + hidden_norm to obtain real DFlash2 context states
+        # Project each chunk's target taps through quantized fc + hidden_norm -> [num_chunks, seq_len, H]
         hn_w = sd["hidden_norm.weight"].float()
-        ctx_all = (x_fc.float() @ q_fc_bf16.float().T)
-        ctx_all = ctx_all * torch.rsqrt(ctx_all.square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps) * hn_w
-        del x_fc, q_fc, aux_chunks
+        ctx_chunks = []
+        for aux_c in aux_chunks:
+            cc = aux_c.float() @ q_fc_bf16.float().T
+            cc = cc * torch.rsqrt(cc.square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps) * hn_w
+            ctx_chunks.append(cc.to(torch.bfloat16).contiguous())
+        del aux_chunks
 
-        # Precompute shared Hessian on normalized context states for DFlash2 layer attention & MLP
-        h_ctx = (ctx_all.T @ ctx_all).double() / max(len(ctx_all), 1)
-        prep_ctx = gptq_prep_fast(h_ctx.float(), act_order=True, damp=damp)
-        del h_ctx
+        # 2. Carve sliding (ctx_len=48, block_size=16) draft windows across all calibration chunks.
+        #    Total windows = num_chunks * 64 -> up to 512 windows = 8192 exact masked draft tokens!
+        ctx_len = 48
+        blk = int(cfg.block_size)
+        stride = 32
+        mask_emb = target_state_dict.get_tensor_rows(
+            "model.language_model.embed_tokens.weight",
+            torch.tensor([int(cfg.mask_token_id)], dtype=torch.long),
+        ).float()
+        mask_emb = mask_emb * torch.rsqrt(mask_emb.square().mean(dim=-1, keepdim=True) + target_rms_eps)
 
-        # Stream through each of the 5 DFlash2 layers on CPU using context activations for calibrated GPTQ
-        cur = ctx_all
+        win_ctx_list: list[torch.Tensor] = []
+        win_noise_list: list[torch.Tensor] = []
+        for c, ids_chunk in enumerate(calib_chunks):
+            ids_1d = ids_chunk.reshape(-1)
+            seq_len = int(ids_1d.shape[0])
+            anchor_positions = list(range(ctx_len, seq_len - blk, stride))
+            if not anchor_positions:
+                continue
+            anchor_ids = ids_1d[anchor_positions]
+            a_emb = target_state_dict.get_tensor_rows("model.language_model.embed_tokens.weight", anchor_ids).float()
+            a_emb = a_emb * torch.rsqrt(a_emb.square().mean(dim=-1, keepdim=True) + target_rms_eps)
+            cc = ctx_chunks[c]
+            for i, pos in enumerate(anchor_positions):
+                win_ctx_list.append(cc[pos - ctx_len : pos])  # [ctx_len, H]
+                noise = torch.empty((blk, cfg.hidden_size), dtype=torch.bfloat16)
+                noise[0] = a_emb[i].to(torch.bfloat16)
+                noise[1:] = mask_emb[0].to(torch.bfloat16)
+                win_noise_list.append(noise)
+
+        win_ctx = torch.stack(win_ctx_list, dim=0)  # [W, ctx_len, H]
+        cur = torch.stack(win_noise_list, dim=0)  # [W, blk, H]
+        del win_ctx_list, win_noise_list
+        num_win = int(cur.shape[0])
+        ctx_flat = torch.cat(ctx_chunks, dim=0).float()  # [N_ctx, H]
+        h_ctx_sum = (ctx_flat.T @ ctx_flat).double()
+        n_ctx = len(ctx_flat)
+        del ctx_flat, ctx_chunks
+
+        pos_ids = torch.arange(ctx_len + blk, dtype=torch.long).unsqueeze(0)  # [1, 64]
+        cos_1, sin_1 = rope_cos_sin(pos_ids, cfg.head_dim, cfg.rope_theta, torch.float32)
+        cos_q, sin_q = cos_1[:, -blk:, :].unsqueeze(1), sin_1[:, -blk:, :].unsqueeze(1)  # [1, 1, blk, D]
+        cos_k, sin_k = cos_1.unsqueeze(1), sin_1.unsqueeze(1)  # [1, 1, ctx+blk, D]
+        groups = cfg.num_attention_heads // cfg.num_key_value_heads
+        scale = cfg.head_dim**-0.5
+
+        def _rmsnorm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            return xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps) * w.float()
+
+        print(f"[dflash2] Exact 5-layer calibration on {num_win} windows ({num_win * blk} draft tokens + {n_ctx} ctx tokens)...", flush=True)
+
         for l_idx in range(cfg.num_hidden_layers):
             tl = time.perf_counter()
             pfx = f"layers.{l_idx}"
-            # Input norm (uncentered standard RMSNorm in DFlash2)
-            in_w = sd[f"{pfx}.input_layernorm.weight"].float()
-            x_norm = cur * torch.rsqrt(cur.square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps) * in_w
-            h_in = ((x_norm.T @ x_norm).double() / max(len(x_norm), 1)).float()
-            prep_in = gptq_prep_fast(h_in, act_order=True, damp=damp)
-            del h_in
 
-            # q_proj sees x_norm; k_proj/v_proj see both x_norm and ctx_all (use combined Hessian)
-            h_kv = ((x_norm.T @ x_norm).double() + (ctx_all.T @ ctx_all).double()) / max(2 * len(x_norm), 1)
-            prep_kv = gptq_prep_fast(h_kv.float(), act_order=True, damp=damp)
-            del h_kv
+            # 1) input_layernorm -> attention_conv.prepare (exact q_proj/k_proj/v_proj input!)
+            x_norm = _rmsnorm(cur, sd[f"{pfx}.input_layernorm.weight"])  # [W, blk, H]
+            ac_base = sd[f"{pfx}.attention_conv.base_kernel"].float()  # [2, K, H]
+            ac_proj = sd[f"{pfx}.attention_conv.kernel_projection.weight"].float()
+            ac_dyn = (x_norm @ ac_proj.T).view(num_win, blk, 2, cfg.conv_kernel_size, cfg.hidden_size // cfg.conv_group_size)
+            q_in = _grouped_dynamic_convolve(x_norm, ac_dyn[..., 0, :, :].contiguous(), ac_base[0], cfg.conv_group_size)
+            ac_finish_dyn = ac_dyn[..., 1, :, :].contiguous()
+            del x_norm, ac_dyn
 
-            for proj, prep in (
-                ("self_attn.q_proj.weight", prep_in),
-                ("self_attn.k_proj.weight", prep_kv),
-                ("self_attn.v_proj.weight", prep_kv),
-            ):
-                k = f"{pfx}.{proj}"
-                q = gptq_search_fast(sd[k].float(), prep, block=128, num_threads=num_threads)
-                out_tensors[k] = q.to(torch.bfloat16).contiguous()
+            q_flat = q_in.reshape(-1, cfg.hidden_size)
+            h_q = ((q_flat.T @ q_flat).double() / len(q_flat)).float()
+            prep_q = gptq_prep_fast(h_q, act_order=True, damp=damp)
+            h_kv = (((q_flat.T @ q_flat).double() + h_ctx_sum) / (len(q_flat) + n_ctx)).float()
+            prep_kv = gptq_prep_fast(h_kv, act_order=True, damp=damp)
+            del h_q, h_kv, q_flat
 
-            # o_proj: calibrate on v_proj(x_norm) projected through head-space (well-conditioned approximation)
-            # or exp-search + damped GPTQ on v-expanded activations
-            k_o = f"{pfx}.self_attn.o_proj.weight"
-            wo = sd[k_o].float()
-            # Use v_proj(x_norm) repeated across GQA ratio (4x) as proxy input distribution for o_proj Hessian
-            v_act = x_norm @ out_tensors[f"{pfx}.self_attn.v_proj.weight"].float().T
-            gqa = cfg.num_attention_heads // cfg.num_key_value_heads
-            v_rep = (
-                v_act.reshape(len(x_norm), cfg.num_key_value_heads, 1, cfg.head_dim)
-                .expand(-1, -1, gqa, -1)
-                .reshape(len(x_norm), cfg.num_attention_heads * cfg.head_dim)
-            )
-            h_o = ((v_rep.T @ v_rep).double() / max(len(v_rep), 1)).float()
-            prep_o = gptq_prep_fast(h_o, act_order=True, damp=max(damp, 0.1))
-            q_o = gptq_search_fast(wo, prep_o, block=128, num_threads=num_threads)
-            out_tensors[k_o] = q_o.to(torch.bfloat16).contiguous()
-            # Post-attention residual proxy using actual GQA-expanded V distribution -> MLP norm
-            attn_proxy = cur + v_rep @ q_o.T
-            del v_act, v_rep, h_o, prep_o
-            post_w = sd[f"{pfx}.post_attention_layernorm.weight"].float()
-            m_in = attn_proxy * torch.rsqrt(attn_proxy.square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps) * post_w
-            h_m = ((m_in.T @ m_in).double() / max(len(m_in), 1)).float()
+            qq = gptq_search_fast(sd[f"{pfx}.self_attn.q_proj.weight"].float(), prep_q, block=128, num_threads=num_threads)
+            qk = gptq_search_fast(sd[f"{pfx}.self_attn.k_proj.weight"].float(), prep_kv, block=128, num_threads=num_threads)
+            qv = gptq_search_fast(sd[f"{pfx}.self_attn.v_proj.weight"].float(), prep_kv, block=128, num_threads=num_threads)
+            out_tensors[f"{pfx}.self_attn.q_proj.weight"] = qq.to(torch.bfloat16).contiguous()
+            out_tensors[f"{pfx}.self_attn.k_proj.weight"] = qk.to(torch.bfloat16).contiguous()
+            out_tensors[f"{pfx}.self_attn.v_proj.weight"] = qv.to(torch.bfloat16).contiguous()
+            del prep_q, prep_kv
+
+            # 2) Exact non-causal DFlash2Attention in chunks -> true pre-o_proj activations!
+            qn_w = sd[f"{pfx}.self_attn.q_norm.weight"].float()
+            kn_w = sd[f"{pfx}.self_attn.k_norm.weight"].float()
+            o_in_chunks = []
+            batch_w = 32
+            for w0 in range(0, num_win, batch_w):
+                w1 = min(num_win, w0 + batch_w)
+                qi = q_in[w0:w1]  # [B, blk, H]
+                ci = win_ctx[w0:w1].float()  # [B, ctx_len, H]
+                bsz = w1 - w0
+                q_t = _rmsnorm((qi @ qq.T).view(bsz, blk, cfg.num_attention_heads, cfg.head_dim), qn_w).transpose(1, 2)
+                k_all = torch.cat([ci @ qk.T, qi @ qk.T], dim=1)
+                v_all = torch.cat([ci @ qv.T, qi @ qv.T], dim=1)
+                k_t = _rmsnorm(k_all.view(bsz, ctx_len + blk, cfg.num_key_value_heads, cfg.head_dim), kn_w).transpose(1, 2)
+                v_t = v_all.view(bsz, ctx_len + blk, cfg.num_key_value_heads, cfg.head_dim).transpose(1, 2)
+                q_t = q_t * cos_q + rotate_half(q_t) * sin_q
+                k_t = k_t * cos_k + rotate_half(k_t) * sin_k
+                k_t = k_t.repeat_interleave(groups, dim=1)
+                v_t = v_t.repeat_interleave(groups, dim=1)
+                probs = torch.softmax(torch.matmul(q_t, k_t.transpose(-1, -2)) * scale, dim=-1)
+                o_in_chunks.append(torch.matmul(probs, v_t).transpose(1, 2).reshape(bsz, blk, -1).contiguous())
+            o_in = torch.cat(o_in_chunks, dim=0)  # [W, blk, 4096]
+            del o_in_chunks, q_in, qq, qk, qv
+
+            o_flat = o_in.reshape(-1, o_in.shape[-1])
+            h_o = ((o_flat.T @ o_flat).double() / len(o_flat)).float()
+            prep_o = gptq_prep_fast(h_o, act_order=True, damp=o_damp)
+            del h_o, o_flat
+            qo = gptq_search_fast(sd[f"{pfx}.self_attn.o_proj.weight"].float(), prep_o, block=128, num_threads=num_threads)
+            out_tensors[f"{pfx}.self_attn.o_proj.weight"] = qo.to(torch.bfloat16).contiguous()
+            del prep_o
+
+            # 3) attention_conv.finish + residual -> post_attention_layernorm -> mlp_conv.prepare
+            attn_out = _grouped_dynamic_convolve(o_in @ qo.T, ac_finish_dyn, ac_base[1], cfg.conv_group_size)
+            del o_in, qo, ac_finish_dyn
+            post_attn = cur.float() + attn_out
+            del attn_out
+
+            m_norm = _rmsnorm(post_attn, sd[f"{pfx}.post_attention_layernorm.weight"])
+            mc_base = sd[f"{pfx}.mlp_conv.base_kernel"].float()
+            mc_proj = sd[f"{pfx}.mlp_conv.kernel_projection.weight"].float()
+            mc_dyn = (m_norm @ mc_proj.T).view(num_win, blk, 2, cfg.conv_kernel_size, cfg.hidden_size // cfg.conv_group_size)
+            m_in = _grouped_dynamic_convolve(m_norm, mc_dyn[..., 0, :, :].contiguous(), mc_base[0], cfg.conv_group_size)
+            mc_finish_dyn = mc_dyn[..., 1, :, :].contiguous()
+            del m_norm, mc_dyn
+
+            m_flat = m_in.reshape(-1, cfg.hidden_size)
+            h_m = ((m_flat.T @ m_flat).double() / len(m_flat)).float()
             prep_m = gptq_prep_fast(h_m, act_order=True, damp=damp)
-            del h_m
+            del h_m, m_flat
 
-            k_g = f"{pfx}.mlp.gate_proj.weight"
-            k_u = f"{pfx}.mlp.up_proj.weight"
-            k_d = f"{pfx}.mlp.down_proj.weight"
-            qg = gptq_search_fast(sd[k_g].float(), prep_m, block=128, num_threads=num_threads)
-            qu = gptq_search_fast(sd[k_u].float(), prep_m, block=128, num_threads=num_threads)
-            out_tensors[k_g] = qg.to(torch.bfloat16).contiguous()
-            out_tensors[k_u] = qu.to(torch.bfloat16).contiguous()
+            qg = gptq_search_fast(sd[f"{pfx}.mlp.gate_proj.weight"].float(), prep_m, block=128, num_threads=num_threads)
+            qu = gptq_search_fast(sd[f"{pfx}.mlp.up_proj.weight"].float(), prep_m, block=128, num_threads=num_threads)
+            out_tensors[f"{pfx}.mlp.gate_proj.weight"] = qg.to(torch.bfloat16).contiguous()
+            out_tensors[f"{pfx}.mlp.up_proj.weight"] = qu.to(torch.bfloat16).contiguous()
+            del prep_m
 
-            # Compute exact SwiGLU intermediate for down_proj Hessian
+            # 4) Exact SwiGLU intermediate -> down_proj GPTQ -> mlp_conv.finish + residual
             inter = torch.nn.functional.silu(m_in @ qg.T) * (m_in @ qu.T)
+            del m_in, qg, qu
             qd = gptq_search_blockdiag(
-                sd[k_d].float(),
-                inter,
+                sd[f"{pfx}.mlp.down_proj.weight"].float(),
+                inter.reshape(-1, inter.shape[-1]),
                 num_groups=down_groups,
                 block=128,
-                damp=damp,
+                damp=down_damp,
                 num_threads=num_threads,
             )
-            out_tensors[k_d] = qd.to(torch.bfloat16).contiguous()
-            cur = attn_proxy + (inter @ qd.T)
-            del x_norm, prep_in, prep_kv, attn_proxy, m_in, prep_m, qg, qu, inter, qd
-            print(f"[dflash2 layer {l_idx}/{cfg.num_hidden_layers}] BFP4-GPTQ done in {time.perf_counter()-tl:.2f}s", flush=True)
+            out_tensors[f"{pfx}.mlp.down_proj.weight"] = qd.to(torch.bfloat16).contiguous()
+            mlp_out = _grouped_dynamic_convolve(inter @ qd.T, mc_finish_dyn, mc_base[1], cfg.conv_group_size)
+            cur = (post_attn + mlp_out).to(torch.bfloat16).contiguous()
+            del inter, qd, mc_finish_dyn, post_attn, mlp_out
+            print(f"[dflash2 layer {l_idx}/{cfg.num_hidden_layers}] EXACT BFP4-GPTQ done in {time.perf_counter()-tl:.2f}s", flush=True)
 
         # Copy all untouched BF16 tensors (norms, dynamic conv, selector codebooks/proj) verbatim
         for k in all_keys:
             if k not in out_tensors:
                 out_tensors[k] = sd[k].contiguous()
         save_file(out_tensors, str(out_dir / "model.safetensors"))
-        print(f"[dflash2] Saved BFP4-GPTQ assistant ({len(out_tensors)} tensors) in {time.perf_counter()-t0:.1f}s -> {out_dir}", flush=True)
+        print(f"[dflash2] Saved EXACT BFP4-GPTQ assistant ({len(out_tensors)} tensors) in {time.perf_counter()-t0:.1f}s -> {out_dir}", flush=True)
     finally:
         sd.close()
+
+
+def _quantize_lm_head_bfp4(
+    state_dict,
+    model_args: MuseGlimmerModelArgs,
+    hiddens_cpu: list[torch.Tensor],
+    out_dir: Path,
+    *,
+    damp: float = 0.15,
+    num_threads: int = 12,
+):
+    """BFP4-GPTQ quantize lm_head.weight [202048, 6656] into standalone lm_head-bfp4-gptq.safetensors.
+
+    Leaves the BF16 lm_head.weight shard in model.safetensors.index.json untouched so
+    --lm-head-dtype bfp8 and --lm-head-cpu-rescore keep exact BF16 precision.
+    """
+    t0 = time.perf_counter()
+    fpath = out_dir / "lm_head-bfp4-gptq.safetensors"
+    if fpath.is_file():
+        print(f"[lm_head] cached at {fpath.name}", flush=True)
+        return
+    norm_w = state_dict["model.language_model.norm.weight"].float()  # uncentered final RMSNorm
+    h_final = torch.zeros(model_args.hidden_size, model_args.hidden_size, dtype=torch.float64)
+    n_tok = 0
+    for h_cpu in hiddens_cpu:
+        hf = h_cpu[0, 0].float()
+        xf = hf * torch.rsqrt(hf.square().mean(dim=-1, keepdim=True) + model_args.rms_norm_eps) * norm_w
+        h_final += (xf.T @ xf).double()
+        n_tok += len(xf)
+    h_final = (h_final / max(n_tok, 1)).float()
+    prep = gptq_prep_fast(h_final, act_order=True, damp=damp)
+    del h_final
+
+    # Process lm_head in 40960-row chunks (~1.08 GB FP32 peak) so RAM stays low on CT104
+    vocab = int(model_args.vocab_size)
+    chunk_rows = 40960  # multiple of 16 for Tensix BFP4
+    q_parts = []
+    for r0 in range(0, vocab, chunk_rows):
+        r1 = min(vocab, r0 + chunk_rows)
+        row_ids = torch.arange(r0, r1, dtype=torch.long)
+        w_chunk = state_dict.get_tensor_rows("lm_head.weight", row_ids).float()
+        q_chunk = gptq_search_fast(w_chunk, prep, block=128, num_threads=num_threads)
+        q_parts.append(q_chunk.to(torch.bfloat16).contiguous())
+        del w_chunk, q_chunk
+    q_all = torch.cat(q_parts, dim=0).contiguous()
+    del q_parts, prep
+    save_file({"lm_head.weight": q_all}, str(fpath))
+    print(f"[lm_head] Saved BFP4-GPTQ lm_head {tuple(q_all.shape)} in {time.perf_counter()-t0:.1f}s -> {fpath}", flush=True)
 
 
 def main():
@@ -821,13 +983,17 @@ def main():
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--mode", choices=("gptq", "exp-search"), default="gptq")
     parser.add_argument("--quantize-attn", action="store_true", help="Also BFP4-GPTQ all 52 target attention projections")
+    parser.add_argument("--quantize-lm-head", action="store_true", help="Also BFP4-GPTQ lm_head into lm_head-bfp4-gptq.safetensors")
     parser.add_argument("--assistant-path", type=Path, default=None, help="Optional BF16 DFlash2 assistant path to BFP4-GPTQ using quantized target taps")
     parser.add_argument("--assistant-out-dir", type=Path, default=None, help="Output dir for BFP4-GPTQ DFlash2 assistant")
-    parser.add_argument("--calib-tokens", type=int, default=8192, help="Total calibration tokens (multiple of 2048)")
+    parser.add_argument("--calib-dir", type=Path, default=None, help="Optional dir with wikitext2_train.txt and ultrachat_sft.txt")
+    parser.add_argument("--calib-tokens", type=int, default=16384, help="Total calibration tokens (multiple of 2048)")
     parser.add_argument("--chunk-len", type=int, default=2048)
-    parser.add_argument("--down-groups", type=int, default=4, help="Block-diagonal groups for down_proj (19968 cols)")
-    parser.add_argument("--damp", type=float, default=0.05)
-    parser.add_argument("--attn-damp", type=float, default=0.1)
+    parser.add_argument("--down-groups", type=int, default=2, help="Block-diagonal groups for down_proj (19968 cols)")
+    parser.add_argument("--damp", type=float, default=0.15)
+    parser.add_argument("--down-damp", type=float, default=0.25)
+    parser.add_argument("--attn-damp", type=float, default=0.20)
+    parser.add_argument("--o-damp", type=float, default=0.12)
     parser.add_argument("--threads", type=int, default=12)
     parser.add_argument("--max-layers", type=int, default=None, help="Limit layers for quick testing")
     parser.add_argument("--verify-only", action="store_true")
@@ -872,8 +1038,8 @@ def main():
     seq_len = int(args.chunk_len)
     assert seq_len % 64 == 0, "chunk_len must be a multiple of 64"
     num_chunks = max(1, (args.calib_tokens + seq_len - 1) // seq_len)
-    calib_chunks = build_calibration_chunks(tokenizer, num_chunks=num_chunks, chunk_len=seq_len)
-    print(f"Prepared {num_chunks} calibration chunks x {seq_len} tokens = {num_chunks * seq_len} total tokens", flush=True)
+    calib_chunks = build_calibration_chunks(tokenizer, num_chunks=num_chunks, chunk_len=seq_len, calib_dir=args.calib_dir)
+    print(f"Prepared {num_chunks} calibration chunks x {seq_len} tokens = {num_chunks * seq_len} total tokens (calib_dir={args.calib_dir})", flush=True)
 
     dev = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), trace_region_size=0)
     t_all = time.perf_counter()
@@ -1026,7 +1192,7 @@ def main():
                         h_o += (xof.T @ xof).double()
                         n_tok += len(xof)
                     h_o = (h_o / max(n_tok, 1)).float()
-                    prep_o = gptq_prep_fast(h_o, act_order=True, damp=args.attn_damp)
+                    prep_o = gptq_prep_fast(h_o, act_order=True, damp=args.o_damp)
                     del h_o
                     qo_bf16 = gptq_search_fast(state_dict[k_o].float(), prep_o, block=128, num_threads=args.threads).to(torch.bfloat16).contiguous()
                     del prep_o
@@ -1131,7 +1297,7 @@ def main():
                     x_down_all,
                     num_groups=args.down_groups,
                     block=128,
-                    damp=args.damp,
+                    damp=args.down_damp,
                     num_threads=args.threads,
                 )
                 del wd_f, x_down_all
@@ -1201,12 +1367,27 @@ def main():
     finally:
         ttnn.close_mesh_device(dev)
 
+    if args.quantize_lm_head and num_layers == model_args.num_hidden_layers:
+        _quantize_lm_head_bfp4(
+            state_dict,
+            model_args,
+            hiddens_cpu,
+            args.out_dir,
+            damp=args.damp,
+            num_threads=args.threads,
+        )
+
     if args.assistant_path and args.assistant_out_dir and len(tap_hiddens_cpu) == 5:
         _quantize_dflash2_assistant(
             args.assistant_path,
             args.assistant_out_dir,
             tap_hiddens_cpu,
-            damp=args.attn_damp,
+            calib_chunks,
+            state_dict,
+            model_args.rms_norm_eps,
+            damp=args.damp,
+            o_damp=args.o_damp,
+            down_damp=args.down_damp,
             down_groups=args.down_groups,
             num_threads=args.threads,
         )

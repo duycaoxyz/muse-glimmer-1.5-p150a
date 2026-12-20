@@ -38,27 +38,33 @@ class Preset:
     slots: int = 3
     outstanding: int = 2
     glu: bool = False
+    split_noc: bool = False
+    fp32_acc: bool = True
+    east_of_dram: bool = False
+    x_coop: bool = False
 
     @property
     def tag(self) -> str:
         return f"stream-c{self.cores_per_bank}w{self.w}" + ("-glu" if self.glu else "")
 
 
-# Microbenchmarked Blackhole p150a presets for Muse-Glimmer-1.5-30B
+# Microbenchmarked Blackhole p150a v9 presets for Muse-Glimmer-1.5-30B
 # (H=6656 kt=208, I=19968 kt=624, QKV+Gate=8704, AttnOut=6656, DFlash FC=33280->6656).
+# Uses east_of_dram=True (eliminating Bank 4..7 NOC0 wrap collision) and x_coop=True
+# (1.0x cooperative DRAM x read + dual-NoC ring L1 gather, saving 2.39 ms/verify).
 PRESETS = {
-    "mlp_gate_up": Preset(cores_per_bank=4, w=4, kb=8, slots=3, outstanding=2, glu=True),
-    "mlp_down": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False),
-    "dflash_mlp_gate_up": Preset(cores_per_bank=3, w=4, kb=8, slots=3, outstanding=2, glu=True),
-    "dflash_mlp_down": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False),
-    "attn_qkv_gate": Preset(cores_per_bank=2, w=2, kb=8, slots=3, outstanding=2, glu=False),
-    "attn_qkv": Preset(cores_per_bank=2, w=2, kb=8, slots=3, outstanding=2, glu=False),
-    "attn_gate": Preset(cores_per_bank=2, w=2, kb=8, slots=3, outstanding=2, glu=False),
-    "attn_out": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False),
-    "dflash_fc": Preset(cores_per_bank=2, w=2, kb=8, slots=3, outstanding=2, glu=False),
-    "dflash_qkv": Preset(cores_per_bank=2, w=2, kb=8, slots=3, outstanding=2, glu=False),
-    "dflash_kv": Preset(cores_per_bank=1, w=4, kb=8, slots=3, outstanding=2, glu=False),
-    "dflash_out": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False),
+    "mlp_gate_up": Preset(cores_per_bank=2, w=4, kb=16, slots=4, outstanding=3, glu=True, east_of_dram=True, x_coop=True),
+    "mlp_down": Preset(cores_per_bank=2, w=4, kb=16, slots=4, outstanding=3, glu=False, east_of_dram=True, x_coop=True),
+    "dflash_mlp_gate_up": Preset(cores_per_bank=2, w=4, kb=16, slots=4, outstanding=3, glu=True, east_of_dram=True, x_coop=True),
+    "dflash_mlp_down": Preset(cores_per_bank=2, w=4, kb=16, slots=4, outstanding=3, glu=False, east_of_dram=True, x_coop=True),
+    "attn_qkv_gate": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False, east_of_dram=True, x_coop=True),
+    "attn_qkv": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False, east_of_dram=True, x_coop=True),
+    "attn_gate": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False, east_of_dram=True, x_coop=True),
+    "attn_out": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False, east_of_dram=True, x_coop=True),
+    "dflash_fc": Preset(cores_per_bank=2, w=4, kb=16, slots=4, outstanding=3, glu=False, east_of_dram=True, x_coop=True),
+    "dflash_qkv": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False, east_of_dram=True, x_coop=True),
+    "dflash_kv": Preset(cores_per_bank=1, w=4, kb=8, slots=3, outstanding=2, glu=False, east_of_dram=True, x_coop=False),
+    "dflash_out": Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, glu=False, east_of_dram=True, x_coop=True),
 }
 
 
@@ -162,7 +168,18 @@ def choose_preset_for_shape(k_dim: int, n_dim: int, *, glu: bool = False, base: 
         kb -= 1
     slots = base.slots if base is not None else 3
     outstanding = base.outstanding if base is not None else 2
-    return Preset(cores_per_bank=cpb, w=w, kb=kb, slots=slots, outstanding=outstanding, glu=glu)
+    return Preset(
+        cores_per_bank=cpb,
+        w=w,
+        kb=kb,
+        slots=slots,
+        outstanding=outstanding,
+        glu=glu,
+        split_noc=base.split_noc if base is not None else False,
+        fp32_acc=base.fp32_acc if base is not None else True,
+        east_of_dram=base.east_of_dram if base is not None else True,
+        x_coop=base.x_coop if base is not None else True,
+    )
 
 
 class StreamDecodeMatmul:
@@ -180,13 +197,16 @@ class StreamDecodeMatmul:
         n_out: int | None = None,
         pad_zero: bool = True,
         use_half_tile: bool = True,
+        col_scale: ttnn.Tensor | None = None,
     ):
         p = preset
         self.device = device
         self.preset = p
         self.weight = weight
+        self.col_scale = col_scale
         self.k_tiles = int(weight.padded_shape[-2]) // 32
         self.n_tiles = int(weight.padded_shape[-1]) // 32
+        max_w = 4 if p.fp32_acc else 8
         if (
             weight.dtype not in TILE_BYTES
             or weight.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
@@ -195,7 +215,7 @@ class StreamDecodeMatmul:
             raise ValueError("StreamDecodeMatmul: weight must be DRAM-interleaved BFP8/BFP4/BF16")
         if (
             self.k_tiles % p.kb
-            or not 1 <= p.w <= 4
+            or not 1 <= p.w <= max_w
             or not 1 <= p.outstanding < p.slots
             or (p.glu and p.w % 2)
         ):
@@ -213,18 +233,27 @@ class StreamDecodeMatmul:
         self.use_half_tile = bool(use_half_tile)
 
         columns = stream_columns(self.n_tiles, p.cores_per_bank, unit=p.w if p.glu else 1)
-        cores = stream_workers(device, p.cores_per_bank)
+        cores = stream_workers(device, p.cores_per_bank, east_of_dram=p.east_of_dram)
         self.core_args = []
+        self.max_ncols_out = 1
+        core_idx = 0
         for b, (cols, bank_cores) in enumerate(zip(columns, cores)):
             run = 0
             for (first, n), core in zip(cols, bank_cores):
                 nv = min(n, n_valid - first)
                 if nv > 0:
+                    ncols_out = nv // 2 if p.glu else nv
+                    self.max_ncols_out = max(self.max_ncols_out, ncols_out)
                     self.core_args.append(
-                        (core, [b, run * self.tile_bytes, nv, first // 2 if p.glu else first])
+                        (core, [b, run * self.tile_bytes, nv, first // 2 if p.glu else first, core_idx])
                     )
+                    core_idx += 1
                 run += n * self.k_tiles
         self.core_set = row_ranges([c for c, _ in self.core_args])
+        self.peer_coords: list[int] = []
+        for core, _ in self.core_args:
+            p_coord = device.worker_core_from_logical_core(core)
+            self.peer_coords.extend([int(p_coord.x), int(p_coord.y)])
         self._progs: dict[tuple, CachedProgram] = {}
 
     def _build_program(self, x: ttnn.Tensor, out: ttnn.Tensor, rows: int, x_first: bool) -> ttnn.ProgramDescriptor:
@@ -233,6 +262,12 @@ class StreamDecodeMatmul:
         pad_zero = self.pad_zero and rows <= 16 and self.out_dtype == ttnn.bfloat16
         out_tile_bytes = TILE_BYTES[self.out_dtype]
         out_elem_bytes = out_tile_bytes // 1024
+        x_is_dram = x.memory_config().buffer_type == ttnn.BufferType.DRAM
+        has_scale = self.col_scale is not None
+        scale_t = self.col_scale if has_scale else x
+        use_split = bool(p.split_noc and (self.k_tiles // p.kb) >= 2)
+        num_cores = len(self.core_args)
+        use_x_coop = bool(p.x_coop and x_is_dram and num_cores > 1 and self.k_tiles >= num_cores)
 
         common = [
             ("kt", self.k_tiles),
@@ -242,32 +277,47 @@ class StreamDecodeMatmul:
             ("th", th),
             ("glu", int(p.glu)),
             ("x_first", int(x_first)),
+            ("x_is_dram", int(x_is_dram)),
+            ("x_coop", int(use_x_coop)),
+            ("num_cores", num_cores),
+            ("split_noc", int(use_split)),
+            ("has_col_scale", int(has_scale)),
         ]
-        accessors = list(ttnn.TensorAccessorArgs(x).get_compile_time_args()) + list(
-            ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        x_acc = list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+        brisc_acc = (
+            x_acc
+            + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(scale_t).get_compile_time_args())
         )
-        addrs = [int(self.weight.buffer_address()), int(out.buffer_address()), int(x.buffer_address())]
+        addrs = [
+            int(self.weight.buffer_address()),
+            int(out.buffer_address()),
+            int(x.buffer_address()),
+            int(scale_t.buffer_address()),
+        ] + (self.peer_coords if use_x_coop else [])
         compute = ttnn.ComputeConfigDescriptor(
             math_fidelity=self.fidelity,
-            fp32_dest_acc_en=True,
+            fp32_dest_acc_en=p.fp32_acc,
             math_approx_mode=False,
         )
+        in1_ct = [
+            ("in1_tile_bytes", self.tile_bytes),
+            ("slots", p.slots),
+            ("outstanding", p.outstanding),
+        ]
         kernels = build_stream_kernels(
             _KERNEL,
             self.core_set,
-            ncrisc_named_ct=common
-            + [
-                ("in1_tile_bytes", self.tile_bytes),
-                ("slots", p.slots),
-                ("outstanding", p.outstanding),
-            ],
+            ncrisc_named_ct=common + in1_ct,
             brisc_named_ct=common
+            + in1_ct
             + [
                 ("out_tile_bytes", out_tile_bytes),
                 ("pad_zero", int(pad_zero)),
             ],
             trisc_named_ct=common,
-            brisc_ct=accessors,
+            ncrisc_ct=x_acc,
+            brisc_ct=brisc_acc,
             ncrisc_common_rt=addrs,
             brisc_common_rt=addrs,
             trisc_common_rt=addrs,
@@ -291,9 +341,24 @@ class StreamDecodeMatmul:
             cb(1, self.weight.dtype, self.tile_bytes, p.slots * p.kb * p.w, 32),
             cb(16, self.out_dtype, th * 32 * out_elem_bytes, 2 * p.w, th),
         ]
-        if x_first:
+        if use_split:
+            cbs.append(cb(2, self.weight.dtype, self.tile_bytes, p.slots * p.kb * p.w, 32))
+        if x_first or use_x_coop:
             cbs.append(cb(3, ttnn.bfloat16, th * 64, 1, th))
-        return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
+        if use_x_coop:
+            cbs.append(cb(6, ttnn.bfloat16, th * 64, 1, th))
+        if has_scale:
+            cbs.append(cb(4, ttnn.bfloat16, th * 64, self.max_ncols_out, th))
+            cbs.append(cb(5, ttnn.bfloat16, th * 64, p.w, th))
+        sems = (
+            [
+                ttnn.SemaphoreDescriptor(id=0, core_ranges=self.core_set, initial_value=0),
+                ttnn.SemaphoreDescriptor(id=1, core_ranges=self.core_set, initial_value=0),
+            ]
+            if use_x_coop
+            else []
+        )
+        return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
     def __call__(
         self,
@@ -310,7 +375,7 @@ class StreamDecodeMatmul:
         rows = int(rows if rows is not None else x_rows)
         if not 1 <= rows <= min(32, x_rows):
             raise ValueError(f"StreamDecodeMatmul: invalid rows={rows} for input shape {x.shape}")
-        use_x_first = bool(x_first and x.memory_config().buffer_type == ttnn.BufferType.DRAM)
+        use_x_first = bool(x_first)
         mc = output_memory_config or self.output_memory_config
         if out is None:
             out_rows = x_rows if (self.pad_zero and rows <= 16) else rows
@@ -321,9 +386,10 @@ class StreamDecodeMatmul:
                 device=self.device,
                 memory_config=mc,
             )
-        key = (rows, use_x_first, str(x.memory_config()), str(out.memory_config()))
+        tensors = [x, self.weight, out] + ([self.col_scale] if self.col_scale is not None else [])
+        key = (rows, use_x_first, str(x.memory_config()), str(out.memory_config()), self.col_scale is not None)
         self._progs.setdefault(key, CachedProgram()).run(
-            [x, self.weight, out],
+            tensors,
             lambda: self._build_program(x, out, rows, use_x_first),
         )
         return out

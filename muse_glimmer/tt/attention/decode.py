@@ -45,6 +45,7 @@ def packed_decode_forward(
     fast_attn_prep_kv=None,
     fast_concat_gate=None,
     tree_meta=None,
+    packed_batch_meta=None,
 ):
     """Verify a physical packed block while every query shares one paged cache."""
     if kv_cache is None:
@@ -77,16 +78,19 @@ def packed_decode_forward(
             else:
                 cos, sin = rope_packed
         if fast_attn_prep_kv is not None:
-            is_tree = tree_meta is not None
+            is_batch = packed_batch_meta is not None
+            is_tree = (tree_meta is not None) and not is_batch
+            meta_tensor = packed_batch_meta if is_batch else (tree_meta if is_tree else position_idx)
+            t_mode = 3 if is_batch else (1 if is_tree else 0)
             q = fast_attn_prep_kv(
                 qg,
                 k_cache,
                 v_cache,
-                tree_meta if is_tree else position_idx,
+                meta_tensor,
                 cos,
                 sin,
                 real_p=real_p,
-                tree_mode=1 if is_tree else 0,
+                tree_mode=t_mode,
             )
             if owns_rope:
                 ttnn.deallocate(cos)

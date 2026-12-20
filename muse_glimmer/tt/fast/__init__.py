@@ -6,6 +6,7 @@ from .attn_prep import FastAttnPrepOp
 from .attn_prep_kv import FastAttnPrepKvOp
 from .common import CachedProgram, TILE_BYTES, plan_noc0_workers, row_ranges, stream_workers
 from .concat_gate import FastConcatGateOp
+from .dflash_attn import FastDFlashAttnPrepKvOp, FastDFlashSdpaOp
 from .decode_matmul import (
     PRESETS,
     Preset,
@@ -34,6 +35,8 @@ __all__ = [
     "FastAttnPrepKvOp",
     "FastAttnPrepOp",
     "FastConcatGateOp",
+    "FastDFlashAttnPrepKvOp",
+    "FastDFlashSdpaOp",
     "FastHead",
     "FastRMSNormOp",
     "HEAD_PRESET_BFP4",

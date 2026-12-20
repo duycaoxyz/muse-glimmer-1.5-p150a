@@ -77,12 +77,13 @@ void kernel_main() {
 #elif defined(COMPILE_FOR_BRISC)
     constexpr uint32_t n_out_tiles = get_named_compile_time_arg_val("n_out_tiles");
     const uint32_t first_col = get_arg_val<uint32_t>(3);
-    constexpr auto out0_args = TensorAccessorArgs<0>();
-    const auto out0 = TensorAccessor(out0_args, get_common_arg_val<uint32_t>(1), tile_bytes);
+    const uint32_t out0_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t out1_addr = get_common_arg_val<uint32_t>(2);
+    auto dram_addr = [](uint32_t base, uint32_t page) __attribute__((always_inline)) {
+        return get_noc_addr_from_bank_id<true>(page & 7u, base + (page >> 3) * tile_bytes);
+    };
 
     if constexpr (glu) {
-        constexpr auto out1_args = TensorAccessorArgs<out0_args.next_compile_time_args_offset()>();
-        const auto out1 = TensorAccessor(out1_args, get_common_arg_val<uint32_t>(2), tile_bytes);
         constexpr uint32_t h = wmax / 2;
         for (uint32_t s = 0; s < nsub; ++s) {
             const uint32_t out_col_base = first_col / 2 + s * h;
@@ -93,8 +94,9 @@ void kernel_main() {
                     const uint32_t row_base = (b * kb + i) * n_out_tiles + out_col_base;
                     const uint32_t row_src = src + i * wmax * tile_bytes;
                     for (uint32_t j = 0; j < h; ++j) {
-                        noc_async_write(row_src + j * tile_bytes, out0.get_noc_addr(row_base + j), tile_bytes);
-                        noc_async_write(row_src + (h + j) * tile_bytes, out1.get_noc_addr(row_base + j), tile_bytes);
+                        const uint32_t page = row_base + j;
+                        noc_async_write(row_src + j * tile_bytes, dram_addr(out0_addr, page), tile_bytes);
+                        noc_async_write(row_src + (h + j) * tile_bytes, dram_addr(out1_addr, page), tile_bytes);
                     }
                 }
                 noc_async_writes_flushed();
@@ -112,7 +114,7 @@ void kernel_main() {
                     const uint32_t row_base = (b * kb + i) * n_out_tiles + col_base;
                     const uint32_t row_src = src + i * wid * tile_bytes;
                     for (uint32_t j = 0; j < wid; ++j) {
-                        noc_async_write(row_src + j * tile_bytes, out0.get_noc_addr(row_base + j), tile_bytes);
+                        noc_async_write(row_src + j * tile_bytes, dram_addr(out0_addr, row_base + j), tile_bytes);
                     }
                 }
                 noc_async_writes_flushed();

@@ -1,22 +1,9 @@
 // SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// Modified by Xylolabs, 2026: the blocked matmul's K loop over a pass's gate and up columns side by side, followed
-// by the GLU epilogue of each mode. Adapted from tenstorrent/tt-metal v0.81.1,
-// ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/bmm_large_block_zm_fused_bias_activation.cpp.
+// Modified for Muse-Glimmer-1.5-30B Blackhole p150a v9: adds MODE 3 ("bf16"):
+//   fp32_dest_acc_en=False, BF16 cb_part (2048 B/tile), SH*SW <= 8 (2x FPU subblock area,
+//   half L1 cb_part, zero reload pass, 4-pair batched SFPU SiLU*mul epilogue).
 // SPDX-License-Identifier: Apache-2.0
-//
-// Compute of glu_matmul (glu_matmul.py). For each (row block, pass): the K loop of the stock blocked matmul on the
-// OBH x 2 PW block (the gate's PW columns, then the up's) in subblocks of SH x SW, in subblock order, under float32
-// dest: each K block's subblock accumulated in dest over IBW K tiles; with more than one K block the partials packed
-// to c_24 (float32) with the packer's L1 accumulation (block 0 without, the later ones with), and the last block
-// reloading them into dest (UnpackToDestFp32 on c_24) before its own K tiles, as the stock factory configures it.
-// - MODE 0 (exact) and 2 (raw): the last block packs g and u to bf16 (c_16) as the stock matmul packs its output.
-//   Exact then copies each (g, u) tile pair back into dest and computes h with the SFPU functions the stock ops run on
-//   bf16 tensors, at their 16-bit-dest parameters (each step rounds to bf16 where the stock op rounds): silu then the
-//   binary multiply (ttnn.mul with a SILU pre-activation), gelu (accurate) then the multiply, or the tanh gelu then
-//   the multiply; h into c_17. Raw leaves g and u to the writer.
-// - MODE 1 (fp32): no reload; every K block's partials accumulate in c_24, the sums are unpacked to dest in float32,
-//   act and the multiply run at float32, and h is rounded to bf16 once, at the pack into c_17.
 
 #include <cstdint>
 
@@ -31,21 +18,20 @@
 
 constexpr uint32_t cb_x = 0, cb_w = 1, cb_gu = 16, cb_h = 17, cb_part = 24;
 
-// h = act(dest 0) * dest 1 into dest 0, with the 16-bit-dest (FP false) or float32 (FP true) forms
 template <uint32_t ACT, bool FP>
-inline void glu_pair() {
+inline void glu_pair(uint32_t dg = 0, uint32_t du = 1) {
     if constexpr (ACT == 0) {
         silu_tile_init();
-        silu_tile<FP>(0);
+        silu_tile<FP>(dg);
     } else if constexpr (ACT == 1) {
         gelu_tile_init<false, FP>();
-        gelu_tile<false, FP>(0);
+        gelu_tile<false, FP>(dg);
     } else {
         gelu_tanh_tile_init<false>();
-        gelu_tanh_tile<FP, false>(0);
+        gelu_tanh_tile<FP, false>(dg);
     }
     mul_binary_tile_init();
-    mul_binary_tile<FP>(0, 1, 0);
+    mul_binary_tile<FP>(dg, du, dg);
 }
 
 void kernel_main() {
@@ -57,16 +43,17 @@ void kernel_main() {
     constexpr uint32_t NB = get_compile_time_arg_val(5);
     constexpr uint32_t NRB = get_compile_time_arg_val(6);
     constexpr uint32_t NP = get_compile_time_arg_val(7);
-    constexpr uint32_t MODE = get_compile_time_arg_val(8);  // 0 exact, 1 fp32, 2 raw
+    constexpr uint32_t MODE = get_compile_time_arg_val(8);  // 0 exact, 1 fp32, 2 raw, 3 bf16
     constexpr uint32_t ACT = get_compile_time_arg_val(9);   // 0 silu, 1 gelu, 2 gelu_tanh
-    static_assert(MODE <= 2 && ACT <= 2 && SH * SW <= 4, "glu: mode, act, subblock");
+    constexpr bool FP32 = MODE == 1;
+    constexpr bool BF16 = MODE == 3;
+    constexpr bool DIRECT_PART = FP32 || BF16;
+    static_assert(MODE <= 3 && ACT <= 2 && (BF16 ? (SH * SW <= 8) : (SH * SW <= 4)), "glu: mode, act, subblock");
     constexpr uint32_t W2 = 2 * PW;
     constexpr uint32_t IN0_NSB = OBH / SH, IN1_NSB = W2 / SW;
     constexpr uint32_t SBT = SH * SW, BLKT = OBH * W2;
     constexpr uint32_t IN0_BLK = OBH * IBW, IN1_BLK = IBW * W2;
-    constexpr bool FP32 = MODE == 1;
-    // the packer's L1 accumulation: with more than one K block (the stock factory's condition), and always in fp32 mode
-    constexpr bool L1ACC = FP32 || NB > 1;
+    constexpr bool L1ACC = DIRECT_PART || NB > 1;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w, cb_part);
     matmul_block_init(cb_x, cb_w, 0, SW, SH, IBW);
@@ -98,7 +85,7 @@ void kernel_main() {
                             ++in0_i;
                             in1_i += W2;
                         }
-                        if (last && !FP32) {
+                        if (last && !DIRECT_PART) {
                             tile_regs_commit();
                             cb_reserve_back(cb_gu, SBT);
                             tile_regs_wait();
@@ -128,8 +115,7 @@ void kernel_main() {
                     }
                     in0_off += SH * IBW;
                 }
-                if constexpr (FP32) {
-                    // every block but the last: the partials go back to the start of c_24 for the next one to add to
+                if constexpr (DIRECT_PART) {
                     if (!last) {
                         for (uint32_t s = 0; s < BLKT; s += SBT) {
                             cb_wait_front(cb_part, SBT);
@@ -144,7 +130,7 @@ void kernel_main() {
                         }
                     }
                     if (b + 2 == NB) {
-                        reload = true;  // the last block reloads the partials
+                        reload = true;
                     }
                 }
                 cb_pop_front(cb_x, IN0_BLK);
@@ -152,32 +138,79 @@ void kernel_main() {
             }
 
             if constexpr (MODE != 2) {
-                // the epilogue: h tile (m, j) from g tile (m, j) and u tile (m, PW + j) of the block, subblock order
-                constexpr uint32_t src = FP32 ? cb_part : cb_gu;
+                constexpr uint32_t src = DIRECT_PART ? cb_part : cb_gu;
                 cb_wait_front(src, BLKT);
-                cb_reserve_back(cb_h, OBH * PW);
-                if constexpr (FP32) {
+                if constexpr (DIRECT_PART) {
                     pack_reconfig_l1_acc(0);
                 }
                 pack_reconfig_data_format(cb_h);
                 reconfig_data_format_srca(cb_w, src);
-                for (uint32_t m = 0; m < OBH; ++m) {
-                    for (uint32_t j = 0; j < PW; ++j) {
-                        const uint32_t sbr = m / SH, rm = m % SH;
-                        const uint32_t ig = (sbr * IN1_NSB + j / SW) * SBT + rm * SW + j % SW;
-                        const uint32_t iu = (sbr * IN1_NSB + (PW + j) / SW) * SBT + rm * SW + (PW + j) % SW;
+                if constexpr (BF16) {
+                    // 8 BF16 DST regs -> stream 4 (gate, up) pairs at a time into 8-tile cb_h
+                    copy_init(src);
+                    const uint32_t total_pairs = OBH * PW;
+                    for (uint32_t idx = 0; idx < total_pairs; idx += 4) {
+                        const uint32_t batch = (total_pairs - idx >= 4) ? 4 : (total_pairs - idx);
                         tile_regs_acquire();
-                        copy_init(src);
-                        copy_tile(src, ig, 0);
-                        copy_tile(src, iu, 1);
-                        glu_pair<ACT, FP32>();
+                        for (uint32_t q = 0; q < batch; ++q) {
+                            const uint32_t cur = idx + q;
+                            const uint32_t m = cur / PW;
+                            const uint32_t j = cur % PW;
+                            const uint32_t sbr = m / SH, rm = m % SH;
+                            const uint32_t ig = (sbr * IN1_NSB + j / SW) * SBT + rm * SW + j % SW;
+                            const uint32_t iu = (sbr * IN1_NSB + (PW + j) / SW) * SBT + rm * SW + (PW + j) % SW;
+                            copy_tile(src, ig, q);
+                            copy_tile(src, iu, batch + q);
+                        }
+                        if constexpr (ACT == 0) {
+                            silu_tile_init();
+                            for (uint32_t q = 0; q < batch; ++q) {
+                                silu_tile<false>(q);
+                            }
+                        } else if constexpr (ACT == 1) {
+                            gelu_tile_init<false, false>();
+                            for (uint32_t q = 0; q < batch; ++q) {
+                                gelu_tile<false, false>(q);
+                            }
+                        } else {
+                            gelu_tanh_tile_init<false>();
+                            for (uint32_t q = 0; q < batch; ++q) {
+                                gelu_tanh_tile<false, false>(q);
+                            }
+                        }
+                        mul_binary_tile_init();
+                        for (uint32_t q = 0; q < batch; ++q) {
+                            mul_binary_tile<false>(q, batch + q, q);
+                        }
                         tile_regs_commit();
+                        cb_reserve_back(cb_h, 4);
                         tile_regs_wait();
-                        pack_tile(0, cb_h);
+                        for (uint32_t q = 0; q < 4; ++q) {
+                            pack_tile(q < batch ? q : 0, cb_h);
+                        }
                         tile_regs_release();
+                        cb_push_back(cb_h, 4);
                     }
+                } else {
+                    cb_reserve_back(cb_h, OBH * PW);
+                    for (uint32_t m = 0; m < OBH; ++m) {
+                        for (uint32_t j = 0; j < PW; ++j) {
+                            const uint32_t sbr = m / SH, rm = m % SH;
+                            const uint32_t ig = (sbr * IN1_NSB + j / SW) * SBT + rm * SW + j % SW;
+                            const uint32_t iu = (sbr * IN1_NSB + (PW + j) / SW) * SBT + rm * SW + (PW + j) % SW;
+                            tile_regs_acquire();
+                            copy_init(src);
+                            copy_tile(src, ig, 0);
+                            copy_tile(src, iu, 1);
+                            glu_pair<ACT, FP32>(0, 1);
+                            tile_regs_commit();
+                            tile_regs_wait();
+                            pack_tile(0, cb_h);
+                            tile_regs_release();
+                        }
+                    }
+                    cb_push_back(cb_h, OBH * PW);
                 }
-                cb_push_back(cb_h, OBH * PW);
                 cb_pop_front(src, BLKT);
                 reconfig_data_format_srca(src, cb_w);
                 matmul_block_init(cb_x, cb_w, 0, SW, SH, IBW);

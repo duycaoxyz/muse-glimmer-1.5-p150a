@@ -156,13 +156,28 @@ class MuseGlimmerModel:
             lm_head_cache = get_cache_file_name(tensor_cache_path, f"lm_head.weight.{self.lm_head_preset.tag}{lm_sfx}")
             lm_head = cached_tensor_placeholder(lm_head_cache, lm_head_dtype, ttnn.TILE_LAYOUT)
             if lm_head is None:
-                lm_head = head_weight_from_state_dict(
-                    state_dict,
-                    "lm_head.weight",
-                    self.lm_head_preset,
-                    hidden_size=hf_config.hidden_size,
-                    vocab_size=hf_config.vocab_size,
-                )
+                lm_head_src = state_dict
+                lm_bfp4_reader = None
+                if lm_head_dtype == ttnn.bfloat4_b and not lm_sfx:
+                    model_dir = getattr(state_dict, "_model_path", None)
+                    bfp4_head_file = (model_dir / "lm_head-bfp4-gptq.safetensors") if model_dir is not None else None
+                    if bfp4_head_file is not None and bfp4_head_file.is_file():
+                        from muse_glimmer.utils.lazy_state_dict import _ShardReader
+
+                        lm_bfp4_reader = _ShardReader(bfp4_head_file)
+                        lm_head_src = lm_bfp4_reader
+                        logger.info(f"Loading BFP4-GPTQ lm_head from {bfp4_head_file.name}")
+                try:
+                    lm_head = head_weight_from_state_dict(
+                        lm_head_src,
+                        "lm_head.weight",
+                        self.lm_head_preset,
+                        hidden_size=hf_config.hidden_size,
+                        vocab_size=hf_config.vocab_size,
+                    )
+                finally:
+                    if lm_bfp4_reader is not None:
+                        lm_bfp4_reader.close()
             self.lm_head_weight = ttnn.as_tensor(
                 lm_head,
                 device=device,
@@ -400,6 +415,7 @@ class MuseGlimmerModel:
         apply_softcap=True,
         return_final_hidden=False,
         argmax_ids_out=None,
+        topk_out=None,
     ):
         logical_seq_len = int(hidden_states.shape[2])
         if not is_decode:
@@ -510,7 +526,13 @@ class MuseGlimmerModel:
         final_hidden = ttnn.clone(hidden_states, memory_config=ttnn.DRAM_MEMORY_CONFIG) if return_final_hidden else None
 
         head_rows = int(hidden_states.shape[2])
-        if self.fast_head is not None and argmax_ids_out is not None and apply_softcap:
+        if self.fast_head is not None and topk_out is not None and apply_softcap:
+            rows = 1 if last_token_only else (int(packed["real_p"]) if (is_decode and packed is not None) else head_rows)
+            vals_out, ids_out = topk_out
+            self.fast_head.topk16(hidden_states, rows=rows, vals=vals_out, ids=ids_out)
+            hidden_states.deallocate(True)
+            logits = vals_out
+        elif self.fast_head is not None and argmax_ids_out is not None and apply_softcap:
             rows = 1 if last_token_only else (int(packed["real_p"]) if (is_decode and packed is not None) else head_rows)
             self.fast_head.argmax_only(hidden_states, argmax_ids_out, rows=rows)
             hidden_states.deallocate(True)

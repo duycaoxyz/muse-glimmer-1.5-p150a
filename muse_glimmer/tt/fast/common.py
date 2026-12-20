@@ -93,13 +93,29 @@ def plan_noc0_workers(grid: tuple[int, int], anchors: list[tuple[int, int]], per
     return out
 
 
-def stream_workers(device, per_bank: int) -> list[list[ttnn.CoreCoord]]:
-    """Per DRAM bank, `per_bank` decode streaming workers with link-disjoint NOC0 response paths."""
+def stream_workers(device, per_bank: int, *, east_of_dram: bool = False) -> list[list[ttnn.CoreCoord]]:
+    """Per DRAM bank, `per_bank` decode streaming workers with link-disjoint NOC0 response paths.
+
+    When `east_of_dram=True` on Blackhole p150a (11x10 harvested grid where DRAM col 1 sits at
+    phys x=9 between logical x=6 [phys 7] and logical x=7 [phys 10]), shifts right-half bank
+    anchors (banks 4..7) to logical x=7 (phys x=10, immediately east of DRAM col 1) so NOC0
+    read responses never wrap around the chip onto banks 0..3's horizontal links.
+    """
     grid = device.compute_with_storage_grid_size()
+    gx, gy = int(grid.x), int(grid.y)
     anchors = [(int(c.x), int(c.y)) for c in device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)]
+    if east_of_dram and len(anchors) == 8 and gx >= 11:
+        # Detect if bank 4..7 anchors sit physically west of the DRAM column gap (phys x jump >= 3)
+        phys_xs = [int(device.worker_core_from_logical_core(ttnn.CoreCoord(x, 0)).x) for x in range(gx)]
+        gap_x = next((x + 1 for x in range(gx - 1) if phys_xs[x + 1] - phys_xs[x] >= 3), None)
+        if gap_x is not None and (gx - gap_x) >= per_bank:
+            anchors = [
+                (gap_x, y) if (b >= 4 and x == gap_x - 1) else (x, y)
+                for b, (x, y) in enumerate(anchors)
+            ]
     return [
         [ttnn.CoreCoord(*c) for c in row]
-        for row in plan_noc0_workers((int(grid.x), int(grid.y)), anchors, per_bank)
+        for row in plan_noc0_workers((gx, gy), anchors, per_bank)
     ]
 
 

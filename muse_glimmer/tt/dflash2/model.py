@@ -26,7 +26,7 @@ from muse_glimmer.tt.attention.operations import (
     split_qkv_heads_prefill,
 )
 
-from muse_glimmer.tt.fast import FastRMSNormOp
+from muse_glimmer.tt.fast import FastDFlashAttnPrepKvOp, FastDFlashSdpaOp, FastRMSNormOp
 from muse_glimmer.tt.matmul_config import decode_1d_program_config
 
 from .config import DFlash2Config
@@ -138,6 +138,52 @@ class DFlash2Drafter:
         else:
             self.fast_norm = None
             self.fast_add_norm = None
+        self._stream_decode = bool(stream_decode)
+        self._fast_dflash_prep: dict[tuple, FastDFlashAttnPrepKvOp] = {}
+        self._fast_dflash_sdpa: dict[tuple, FastDFlashSdpaOp] = {}
+
+    def supports_fast_dflash_attn(self) -> bool:
+        cfg = self.config
+        return bool(
+            self._stream_decode
+            and cfg.head_dim % 64 == 0
+            and cfg.num_attention_heads % cfg.num_key_value_heads == 0
+        )
+
+    def _get_fast_prep(self, capacity: int, block: int, *, kv_only: bool, has_rope: bool) -> FastDFlashAttnPrepKvOp:
+        key = (int(capacity), int(block), bool(kv_only), bool(has_rope))
+        op = self._fast_dflash_prep.get(key)
+        if op is None:
+            cfg = self.config
+            op = FastDFlashAttnPrepKvOp(
+                self.mesh_device,
+                num_q_heads=cfg.num_attention_heads,
+                num_kv_heads=cfg.num_key_value_heads,
+                head_dim=cfg.head_dim,
+                capacity=int(capacity),
+                eps=cfg.rms_norm_eps,
+                block=int(block),
+                kv_only=bool(kv_only),
+                has_rope=bool(has_rope),
+            )
+            self._fast_dflash_prep[key] = op
+        return op
+
+    def _get_fast_sdpa(self, capacity: int, block: int) -> FastDFlashSdpaOp:
+        key = (int(capacity), int(block))
+        op = self._fast_dflash_sdpa.get(key)
+        if op is None:
+            cfg = self.config
+            op = FastDFlashSdpaOp(
+                self.mesh_device,
+                num_q_heads=cfg.num_attention_heads,
+                num_kv_heads=cfg.num_key_value_heads,
+                head_dim=cfg.head_dim,
+                capacity=int(capacity),
+                block=int(block),
+            )
+            self._fast_dflash_sdpa[key] = op
+        return op
 
     @staticmethod
     def _linear(x, w, kcfg, memory_config=ttnn.DRAM_MEMORY_CONFIG):
@@ -824,11 +870,15 @@ class DFlash2Drafter:
         fixed_cos,
         fixed_sin,
         attn_mask,
+        *,
+        valid_len=None,
+        topk_vals_out=None,
+        topk_ids_out=None,
     ):
         """Static-shape DFlash2 propose suitable for trace capture and replay.
 
         noise: [1, 1, 32, H] TILE BF16 (rows 0..15 valid, rows 16..31 zeros).
-        Returns (topk_vals [1,1,32,W], topk_ids [1,1,32,W], hidden_proj [1,1,32,R]).
+        Returns (topk_vals, topk_ids, hidden_proj [1,1,32,R]).
         """
         cfg = self.config
         block = cfg.block_size
@@ -838,15 +888,30 @@ class DFlash2Drafter:
         if int(noise.shape[2]) != 32:
             raise ValueError(f"fixed_propose_forward expects 32-row padded noise tile, got {noise.shape}")
 
-        sdpa_pc = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=self.mesh_device.compute_with_storage_grid_size(),
-            q_chunk_size=32,
-            k_chunk_size=32,
-            exp_approx_mode=False,
-            max_cores_per_head_batch=16,
-        )
         preroped_cache = fixed_cos is None or fixed_sin is None
         use_batched_kv = isinstance(write_idxs, ttnn.Tensor)
+        use_fast_dflash_attn = bool(
+            self.supports_fast_dflash_attn()
+            and preroped_cache
+            and use_batched_kv
+            and valid_len is not None
+            and capacity % 32 == 0
+        )
+        fast_prep = (
+            self._get_fast_prep(capacity, block, kv_only=False, has_rope=True) if use_fast_dflash_attn else None
+        )
+        fast_sdpa = self._get_fast_sdpa(capacity, block) if use_fast_dflash_attn else None
+        sdpa_pc = (
+            None
+            if use_fast_dflash_attn
+            else ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=self.mesh_device.compute_with_storage_grid_size(),
+                q_chunk_size=32,
+                k_chunk_size=32,
+                exp_approx_mode=False,
+                max_cores_per_head_batch=16,
+            )
+        )
         use_fast_norm = self.fast_norm is not None and self.fast_add_norm is not None
         stream = ttnn.clone(noise, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         normed = self.fast_norm(stream, self.weights.layers[0].input_layernorm) if use_fast_norm else None
@@ -863,92 +928,107 @@ class DFlash2Drafter:
             attn_in, attn_dyn = weights.attention_conv.prepare(normed)
             ttnn.deallocate(normed)
 
-            qkv = self._run_qkv_proj(attn_in, weights, decode_rows=block, memory_config=ttnn.L1_MEMORY_CONFIG)
-            ttnn.deallocate(attn_in)
-            q_sharded_mem = None if use_batched_kv else self._q_sharded_mem(qkv, qkv_dim)
-            q, k, v = split_qkv_heads_prefill(qkv, cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
-            ttnn.deallocate(qkv)
-            q = ttnn.slice(q, [0, 0, 0, 0], [1, heads, block, head_dim])
-            k = ttnn.slice(k, [0, 0, 0, 0], [1, kv_heads, block, head_dim])
-            v = ttnn.slice(v, [0, 0, 0, 0], [1, kv_heads, block, head_dim])
-            q = apply_per_head_norm(
-                q, weights.q_norm, cfg.rms_norm_eps, with_scale=True, memory_config=ttnn.L1_MEMORY_CONFIG
-            )
-            k = apply_per_head_norm(
-                k, weights.k_norm, cfg.rms_norm_eps, with_scale=True, memory_config=ttnn.L1_MEMORY_CONFIG
-            )
-            q = apply_rope(q, cos_q, sin_q, memory_config=ttnn.L1_MEMORY_CONFIG)
-            if preroped_cache:
-                k = apply_rope(k, cos_q, sin_q, memory_config=ttnn.L1_MEMORY_CONFIG)
-            q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            q = ttnn.slice(q, [0, 0, 0, 0], [1, heads, block, head_dim])
-            if use_batched_kv:
-                fixed_kv_update(k_cache, v_cache, k, v, write_idxs, block=block)
-            else:
-                self._write_fixed_kv(k_cache, v_cache, k, v, write_idxs, q_sharded_mem, cfg)
-            ttnn.deallocate(k)
-            ttnn.deallocate(v)
-
-            roped_k = k_cache if preroped_cache else apply_rope(k_cache, fixed_cos, fixed_sin)
-            q_packed = ttnn.reshape(q, (1, 1, heads * block, head_dim))
-            q_packed = ttnn.to_layout(q_packed, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(q)
-
-            default_parts = 4 if kv_heads >= 8 else (2 if kv_heads >= 2 else 1)
-            env_parts = os.getenv("MUSE_DFLASH_SDPA_PARTS")
-            num_parts = int(env_parts) if env_parts else default_parts
-            if num_parts < 1 or kv_heads % num_parts != 0 or heads % num_parts != 0:
-                num_parts = default_parts
-            if num_parts == 1:
-                sdpa = ttnn.transformer.scaled_dot_product_attention_decode(
-                    q_packed,
-                    roped_k,
+            if use_fast_dflash_attn:
+                qkv = self._run_qkv_proj(attn_in, weights, decode_rows=block, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(attn_in)
+                q = fast_prep(
+                    qkv,
+                    weights.k_norm,
+                    k_cache,
                     v_cache,
-                    is_causal=False,
-                    attn_mask=attn_mask,
-                    scale=head_dim**-0.5,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    program_config=sdpa_pc,
+                    write_idxs,
+                    q_norm=weights.q_norm,
+                    cos_q=cos_q,
+                    sin_q=sin_q,
                 )
+                ttnn.deallocate(qkv)
+                attn_out_pad = fast_sdpa(q, k_cache, v_cache, valid_len)
+                ttnn.deallocate(q)
             else:
-                parts = []
-                heads_per_part = heads // num_parts
-                kv_per_part = kv_heads // num_parts
-                rows_per_part = heads_per_part * block
-                for part in range(num_parts):
-                    row_start = part * rows_per_part
-                    kv_start = part * kv_per_part
-                    q_part = ttnn.slice(q_packed, [0, 0, row_start, 0], [1, 1, row_start + rows_per_part, head_dim])
-                    k_part = ttnn.slice(roped_k, [0, kv_start, 0, 0], [1, kv_start + kv_per_part, capacity, head_dim])
-                    v_part = ttnn.slice(v_cache, [0, kv_start, 0, 0], [1, kv_start + kv_per_part, capacity, head_dim])
-                    mask_part = ttnn.slice(attn_mask, [0, 0, row_start, 0], [1, 1, row_start + rows_per_part, capacity])
-                    parts.append(
-                        ttnn.transformer.scaled_dot_product_attention_decode(
-                            q_part,
-                            k_part,
-                            v_part,
-                            is_causal=False,
-                            attn_mask=mask_part,
-                            scale=head_dim**-0.5,
-                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                            program_config=sdpa_pc,
-                        )
+                qkv = self._run_qkv_proj(attn_in, weights, decode_rows=block, memory_config=ttnn.L1_MEMORY_CONFIG)
+                ttnn.deallocate(attn_in)
+                q_sharded_mem = None if use_batched_kv else self._q_sharded_mem(qkv, qkv_dim)
+                q, k, v = split_qkv_heads_prefill(qkv, cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
+                ttnn.deallocate(qkv)
+                q = ttnn.slice(q, [0, 0, 0, 0], [1, heads, block, head_dim])
+                k = ttnn.slice(k, [0, 0, 0, 0], [1, kv_heads, block, head_dim])
+                v = ttnn.slice(v, [0, 0, 0, 0], [1, kv_heads, block, head_dim])
+                q = apply_per_head_norm(
+                    q, weights.q_norm, cfg.rms_norm_eps, with_scale=True, memory_config=ttnn.L1_MEMORY_CONFIG
+                )
+                k = apply_per_head_norm(
+                    k, weights.k_norm, cfg.rms_norm_eps, with_scale=True, memory_config=ttnn.L1_MEMORY_CONFIG
+                )
+                q = apply_rope(q, cos_q, sin_q, memory_config=ttnn.L1_MEMORY_CONFIG)
+                if preroped_cache:
+                    k = apply_rope(k, cos_q, sin_q, memory_config=ttnn.L1_MEMORY_CONFIG)
+                q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                q = ttnn.slice(q, [0, 0, 0, 0], [1, heads, block, head_dim])
+                if use_batched_kv:
+                    fixed_kv_update(k_cache, v_cache, k, v, write_idxs, block=block)
+                else:
+                    self._write_fixed_kv(k_cache, v_cache, k, v, write_idxs, q_sharded_mem, cfg)
+                ttnn.deallocate(k)
+                ttnn.deallocate(v)
+
+                roped_k = k_cache if preroped_cache else apply_rope(k_cache, fixed_cos, fixed_sin)
+                q_packed = ttnn.reshape(q, (1, 1, heads * block, head_dim))
+                q_packed = ttnn.to_layout(q_packed, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(q)
+
+                default_parts = 4 if kv_heads >= 8 else (2 if kv_heads >= 2 else 1)
+                env_parts = os.getenv("MUSE_DFLASH_SDPA_PARTS")
+                num_parts = int(env_parts) if env_parts else default_parts
+                if num_parts < 1 or kv_heads % num_parts != 0 or heads % num_parts != 0:
+                    num_parts = default_parts
+                if num_parts == 1:
+                    sdpa = ttnn.transformer.scaled_dot_product_attention_decode(
+                        q_packed,
+                        roped_k,
+                        v_cache,
+                        is_causal=False,
+                        attn_mask=attn_mask,
+                        scale=head_dim**-0.5,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        program_config=sdpa_pc,
                     )
-                    for tensor in (q_part, k_part, v_part, mask_part):
+                else:
+                    parts = []
+                    heads_per_part = heads // num_parts
+                    kv_per_part = kv_heads // num_parts
+                    rows_per_part = heads_per_part * block
+                    for part in range(num_parts):
+                        row_start = part * rows_per_part
+                        kv_start = part * kv_per_part
+                        q_part = ttnn.slice(q_packed, [0, 0, row_start, 0], [1, 1, row_start + rows_per_part, head_dim])
+                        k_part = ttnn.slice(roped_k, [0, kv_start, 0, 0], [1, kv_start + kv_per_part, capacity, head_dim])
+                        v_part = ttnn.slice(v_cache, [0, kv_start, 0, 0], [1, kv_start + kv_per_part, capacity, head_dim])
+                        mask_part = ttnn.slice(attn_mask, [0, 0, row_start, 0], [1, 1, row_start + rows_per_part, capacity])
+                        parts.append(
+                            ttnn.transformer.scaled_dot_product_attention_decode(
+                                q_part,
+                                k_part,
+                                v_part,
+                                is_causal=False,
+                                attn_mask=mask_part,
+                                scale=head_dim**-0.5,
+                                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                program_config=sdpa_pc,
+                            )
+                        )
+                        for tensor in (q_part, k_part, v_part, mask_part):
+                            ttnn.deallocate(tensor)
+                    sdpa = ttnn.concat(parts, dim=2)
+                    for tensor in parts:
                         ttnn.deallocate(tensor)
-                sdpa = ttnn.concat(parts, dim=2)
-                for tensor in parts:
-                    ttnn.deallocate(tensor)
-            ttnn.deallocate(q_packed)
-            if not preroped_cache:
-                ttnn.deallocate(roped_k)
-            sdpa = ttnn.reshape(sdpa, (1, heads, block, head_dim))
-            attn_out = concat_heads(sdpa, is_decode_mode=False, memory_config=ttnn.L1_MEMORY_CONFIG)
-            ttnn.deallocate(sdpa)
-            # Pad to 32 rows BEFORE o_proj so o_proj hits the streaming/1D path
-            # and feeds directly into attention_conv.finish without a second pad.
-            attn_out_pad = ttnn.pad(attn_out, [(0, 0), (0, 0), (0, 32 - block), (0, 0)], value=0.0)
-            ttnn.deallocate(attn_out)
+                ttnn.deallocate(q_packed)
+                if not preroped_cache:
+                    ttnn.deallocate(roped_k)
+                sdpa = ttnn.reshape(sdpa, (1, heads, block, head_dim))
+                attn_out = concat_heads(sdpa, is_decode_mode=False, memory_config=ttnn.L1_MEMORY_CONFIG)
+                ttnn.deallocate(sdpa)
+                attn_out_pad = ttnn.pad(attn_out, [(0, 0), (0, 0), (0, 32 - block), (0, 0)], value=0.0)
+                ttnn.deallocate(attn_out)
             attn_proj = self._run_o_proj(attn_out_pad, weights, decode_rows=block)
             ttnn.deallocate(attn_out_pad)
             attn_conv_out = weights.attention_conv.finish(attn_proj, attn_dyn)
@@ -1013,8 +1093,14 @@ class DFlash2Drafter:
                 stream, weight=self.weights.final_norm, epsilon=cfg.rms_norm_eps, compute_kernel_config=self._norm_ck
             )
             ttnn.deallocate(stream)
-        if self.target_fast_head is not None:
+        if self.target_fast_head is not None and cfg.selector_top_k <= 16 and block <= 16:
+            topk_vals, topk_ids = self.target_fast_head.topk16(
+                hidden, rows=block, vals=topk_vals_out, ids=topk_ids_out
+            )
+        elif self.target_fast_head is not None:
             logits = self.target_fast_head.logits(hidden, rows=block, out_dtype=ttnn.bfloat16, pad_zero=True)
+            topk_vals, topk_ids, _ = device_chunked_topk(logits, cfg.vocab_size)
+            ttnn.deallocate(logits)
         else:
             raw_logits = ttnn.linear(
                 hidden,
@@ -1023,8 +1109,8 @@ class DFlash2Drafter:
                 compute_kernel_config=self._ck,
             )
             logits = self._apply_logit_scaling_and_softcap(raw_logits)
-        topk_vals, topk_ids, _ = device_chunked_topk(logits, cfg.vocab_size)
-        ttnn.deallocate(logits)
+            topk_vals, topk_ids, _ = device_chunked_topk(logits, cfg.vocab_size)
+            ttnn.deallocate(logits)
         hidden_proj = ttnn.linear(
             hidden,
             self.weights.selector_hidden_proj,
@@ -1034,12 +1120,17 @@ class DFlash2Drafter:
         ttnn.deallocate(hidden)
         return topk_vals, topk_ids, hidden_proj
 
-    def select_draft_tokens(self, topk_vals_tt, topk_ids_tt, hidden_proj_tt, anchor_id: int) -> list[int]:
-        """Read tiny top-k + hidden_proj buffers to host and run bigram CandidateSelector."""
-        rows = slice(1, self.config.block_size)
-        # Read BF16 tensors before UINT16 top-k indices to avoid a ttnn 0.84.0
-        # Blackhole readback stall when reading BF16 immediately after UINT16.
+    def _read_topk_and_proj(self, topk_vals_tt, topk_ids_tt, hidden_proj_tt):
+        """Read compact top-k + hidden_proj tensors to host (supports both direct topk16 and chunked topk)."""
+        block = self.config.block_size
+        rows = slice(1, block)
         hp_host = ttnn.to_torch(hidden_proj_tt)[0, 0, rows]
+        if tuple(topk_vals_tt.shape) == (1, 1, 1, block * 16):
+            vals_host = ttnn.to_torch(topk_vals_tt).reshape(block, 16)[rows].float()
+            ids_host = ttnn.to_torch(topk_ids_tt).reshape(block, 16)[rows].to(torch.int64)
+            k = self.config.selector_top_k
+            return vals_host[:, :k], ids_host[:, :k], hp_host
+        # Legacy chunked top-k path: read BF16 before UINT16 to avoid Blackhole readback stall.
         vals_host = ttnn.to_torch(topk_vals_tt)[0, 0, rows]
         ids_host = ttnn.to_torch(topk_ids_tt)[0, 0, rows]
         scores, candidates = merge_chunked_topk(
@@ -1049,6 +1140,11 @@ class DFlash2Drafter:
             vocab_size=self.config.vocab_size,
             k=self.config.selector_top_k,
         )
+        return scores, candidates, hp_host
+
+    def select_draft_tokens(self, topk_vals_tt, topk_ids_tt, hidden_proj_tt, anchor_id: int) -> list[int]:
+        """Read tiny top-k + hidden_proj buffers to host and run bigram CandidateSelector."""
+        scores, candidates, hp_host = self._read_topk_and_proj(topk_vals_tt, topk_ids_tt, hidden_proj_tt)
         return self.selector.select(scores, candidates, hp_host, anchor_id)
 
     def select_draft_tree(
@@ -1062,29 +1158,34 @@ class DFlash2Drafter:
         tree_size: int = 32,
     ) -> tuple[list[int], list[int], list[int]]:
         """Read tiny top-k + hidden_proj buffers and build a 32-node speculative verification tree."""
-        rows = slice(1, self.config.block_size)
-        hp_host = ttnn.to_torch(hidden_proj_tt)[0, 0, rows]
-        vals_host = ttnn.to_torch(topk_vals_tt)[0, 0, rows]
-        ids_host = ttnn.to_torch(topk_ids_tt)[0, 0, rows]
-        scores, candidates = merge_chunked_topk(
-            vals_host,
-            ids_host,
-            self.topk_offsets,
-            vocab_size=self.config.vocab_size,
-            k=self.config.selector_top_k,
-        )
+        scores, candidates, hp_host = self._read_topk_and_proj(topk_vals_tt, topk_ids_tt, hidden_proj_tt)
         return self.selector.build_tree(scores, candidates, hp_host, anchor_id, temp=temp, tree_size=tree_size)
 
     def fixed_append_forward(self, caches, aux_concat, write_idxs, *, cos_a=None, sin_a=None, block: int | None = None):
         """Project and append accepted target taps into fixed caches (supports 16-row linear or 32-row tree)."""
         cfg = self.config
         n_rows = int(block) if block is not None else cfg.block_size
+        capacity = int(caches[0][0].shape[2])
         anchor_h = self._project_anchor_hidden(aux_concat, decode_rows=n_rows)
         q_sharded_mem = None
         use_batched_kv = isinstance(write_idxs, ttnn.Tensor)
+        has_rope = cos_a is not None and sin_a is not None
+        use_fast_kv_prep = bool(
+            self.supports_fast_dflash_attn()
+            and use_batched_kv
+            and int(anchor_h.shape[2]) == 32
+            and capacity % 32 == 0
+        )
+        fast_kv_prep = (
+            self._get_fast_prep(capacity, n_rows, kv_only=True, has_rope=has_rope) if use_fast_kv_prep else None
+        )
         for layer, (k_cache, v_cache) in enumerate(caches):
             weights = self.weights.layers[layer]
             kv = self._run_kv_proj(anchor_h, weights, decode_rows=n_rows)
+            if use_fast_kv_prep:
+                fast_kv_prep(kv, weights.k_norm, k_cache, v_cache, write_idxs, cos_q=cos_a, sin_q=sin_a)
+                ttnn.deallocate(kv)
+                continue
             kv_width = cfg.num_key_value_heads * cfg.head_dim
             k = ttnn.slice(kv, [0, 0, 0, 0], [1, 1, n_rows, kv_width])
             v = ttnn.slice(kv, [0, 0, 0, kv_width], [1, 1, n_rows, 2 * kv_width])
@@ -1093,7 +1194,7 @@ class DFlash2Drafter:
             k = apply_per_head_norm(k, weights.k_norm, cfg.rms_norm_eps, with_scale=True)
             k = ttnn.transpose(k, 1, 2)
             v = ttnn.transpose(v, 1, 2)
-            if cos_a is not None and sin_a is not None:
+            if has_rope:
                 k = apply_rope(k, cos_a, sin_a)
             ttnn.deallocate(kv)
             if use_batched_kv:

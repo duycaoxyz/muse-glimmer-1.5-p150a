@@ -35,7 +35,7 @@ class StreamUnstreamer:
         self.n_out_tiles = self.n_tiles // 2 if p.glu else self.n_valid
 
         columns = stream_columns(self.n_tiles, p.cores_per_bank, unit=p.w if p.glu else 1)
-        cores = stream_workers(device, p.cores_per_bank)
+        cores = stream_workers(device, p.cores_per_bank, east_of_dram=True)
         self.core_args = []
         for b, (cols, bank_cores) in enumerate(zip(columns, cores)):
             run = 0

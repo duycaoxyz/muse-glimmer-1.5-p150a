@@ -183,6 +183,11 @@ class MuseGlimmerAttention:
             raise ValueError("Muse Glimmer decode requires a packed verification block")
         rope_packed = packed.get("rope_packed", {}).get(self.config.layer_type)
         pt = packed.get("swa_page_table", packed["page_table"]) if self.ring_pages > 0 else packed["page_table"]
+        b_meta = (
+            packed.get("swa_batch_kv_meta", packed.get("batch_kv_meta"))
+            if self.ring_pages > 0
+            else packed.get("batch_kv_meta")
+        )
         output, self.pending_tail = packed_decode_forward(
             hidden_states,
             cos,
@@ -205,6 +210,7 @@ class MuseGlimmerAttention:
             fast_attn_prep_kv=self.fast_attn_prep_kv,
             fast_concat_gate=self.fast_concat_gate,
             tree_meta=packed.get("tree_meta"),
+            packed_batch_meta=b_meta,
         )
         return output
 

@@ -14,6 +14,7 @@
 //           NoC and write their 16 private scratch branches in parallel while the parent updates `cp0/cp1`.
 //         - When `tree_parallel == 0` (small grids): serial fallback on the 4 K/V cores.
 //   2 = promote-only (`winner >= 16` canonicalization on generation exit; skips Q/qg/TRISC work)
+//   3 = multi-slot batched scatter (`real_p` independent users: row `r` -> `phys_page=meta[2*r]`, `slot=meta[2*r+1]`)
 //
 // Formats (`k_fmt`, `v_fmt`): 0 = BF16 (2048B), 1 = BFP8 (1088B), 2 = BFP4 (576B).
 
@@ -226,6 +227,41 @@ FORCE_INLINE void update_kv_cache(
                 noc_async_write_page(cache_tile_id(cp1, head, 1, w), cache_acc, buf + 3u * tb);
             }
             noc_async_writes_flushed();
+        }
+        noc_async_write_barrier();
+        cb_push_back(cb_kv_scratch, 9);
+        cb_pop_front(cb_kv_scratch, 9);
+        return;
+    }
+
+    if constexpr (tree_mode == 3) {
+        // Multi-slot batched decode update: each row r in 0..real_p-1 writes to an
+        // independent physical page `meta[2*r]` and token slot `meta[2*r + 1]` (0..63).
+        // Slots with phys_page == 0xFFFFFFFFu are skipped (inactive batch slot).
+        uint32_t flip = 0;
+        for (uint32_t r = 0; r < real_p; ++r) {
+            const uint32_t pg = meta[2u * r];
+            if (pg == 0xFFFFFFFFu) {
+                continue;
+            }
+            const uint32_t slot = meta[2u * r + 1u];
+            const uint32_t half = slot >> 5;
+            const uint32_t row = slot & 31u;
+            for (uint32_t w0 = 0; w0 < wt; w0 += 4u) {
+                const uint32_t wn = (w0 + 4u <= wt) ? 4u : (wt - w0);
+                const uint32_t buf = (flip++ & 1u) ? work_b : work_a;
+                for (uint32_t j = 0; j < wn; ++j) {
+                    noc_async_read_page(cache_tile_id(pg, head, half, w0 + j), cache_acc, buf + j * tb);
+                }
+                noc_async_read_barrier();
+                for (uint32_t j = 0; j < wn; ++j) {
+                    copy_row_in_l1<fmt>(buf + j * tb, row, src_base + (w0 + j) * tb, r);
+                }
+                for (uint32_t j = 0; j < wn; ++j) {
+                    noc_async_write_page(cache_tile_id(pg, head, half, w0 + j), cache_acc, buf + j * tb);
+                }
+                noc_async_writes_flushed();
+            }
         }
         noc_async_write_barrier();
         cb_push_back(cb_kv_scratch, 9);

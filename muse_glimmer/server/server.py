@@ -613,7 +613,7 @@ class Engine:
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
 
-    def _fixed_draft_forward(self):
+    def _fixed_draft_forward(self, *, topk_vals_out=None, topk_ids_out=None):
         rope_cos, rope_sin = self.model.rope_caches_2d["sliding_attention"]
         cos_q = ttnn.unsqueeze_to_4D(
             ttnn.embedding(self._draft_position_idx, rope_cos, layout=ttnn.TILE_LAYOUT)
@@ -621,12 +621,15 @@ class Engine:
         sin_q = ttnn.unsqueeze_to_4D(
             ttnn.embedding(self._draft_position_idx, rope_sin, layout=ttnn.TILE_LAYOUT)
         )
-        mask = ttnn.embedding(self._draft_valid_len, self._draft_mask_table, layout=ttnn.TILE_LAYOUT)
-        mask = ttnn.reshape(mask, (1, 1, 1, DFLASH_CACHE_CAPACITY))
-        mask = ttnn.repeat(
-            mask,
-            [1, 1, self.dflash_config.num_attention_heads * self.dflash_config.block_size, 1],
-        )
+        if self.drafter.supports_fast_dflash_attn():
+            mask = None
+        else:
+            mask = ttnn.embedding(self._draft_valid_len, self._draft_mask_table, layout=ttnn.TILE_LAYOUT)
+            mask = ttnn.reshape(mask, (1, 1, 1, DFLASH_CACHE_CAPACITY))
+            mask = ttnn.repeat(
+                mask,
+                [1, 1, self.dflash_config.num_attention_heads * self.dflash_config.block_size, 1],
+            )
         topk_vals, topk_ids, hidden_proj = self.drafter.fixed_propose_forward(
             self._draft_noise,
             self.fixed_anchor_caches,
@@ -636,13 +639,47 @@ class Engine:
             None,
             None,
             mask,
+            valid_len=self._draft_valid_len,
+            topk_vals_out=topk_vals_out,
+            topk_ids_out=topk_ids_out,
         )
-        for tensor in (cos_q, sin_q, mask):
-            ttnn.deallocate(tensor)
+        ttnn.deallocate(cos_q)
+        ttnn.deallocate(sin_q)
+        if mask is not None:
+            ttnn.deallocate(mask)
         return topk_vals, topk_ids, hidden_proj
 
     def _draft_trace_forward(self):
-        """DFlash2 proposal + chunked top-k + selector hidden_proj, entirely on device."""
+        """DFlash2 proposal + in-kernel top-16 + selector hidden_proj, entirely on device."""
+        use_direct_topk = (
+            self.drafter.target_fast_head is not None
+            and self.dflash_config.selector_top_k <= 16
+            and self.dflash_config.block_size <= 16
+        )
+        if use_direct_topk:
+            if self._draft_topk_vals is None:
+                n = self.dflash_config.block_size * 16
+                self._draft_topk_vals = ttnn.empty(
+                    [1, 1, 1, n],
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.mesh_device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                self._draft_topk_ids = ttnn.empty(
+                    [1, 1, 1, n],
+                    dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.mesh_device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+            _, _, hidden_proj = self._fixed_draft_forward(
+                topk_vals_out=self._draft_topk_vals,
+                topk_ids_out=self._draft_topk_ids,
+            )
+            ttnn.copy(hidden_proj, self._draft_hidden_proj)
+            ttnn.deallocate(hidden_proj)
+            return
         topk_vals, topk_ids, hidden_proj = self._fixed_draft_forward()
         if self._draft_topk_vals is None:
             self._draft_topk_vals = ttnn.clone(topk_vals, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -779,6 +816,28 @@ class Engine:
         }
         if use_tree:
             packed["tree_meta"] = self._tree_meta
+        use_fast_topk_rescore = (
+            self.lm_head_cpu_rescore
+            and self.model.fast_head is not None
+            and self.lm_head_rescore_k <= 16
+            and real_p <= 32
+        )
+        if use_fast_topk_rescore and self._verify_topk_vals is None:
+            n = PHYSICAL_VERIFY_TOKENS * 16
+            self._verify_topk_vals = ttnn.empty(
+                [1, 1, 1, n],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self._verify_topk_ids = ttnn.empty(
+                [1, 1, 1, n],
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
         out = self.model(
             hidden,
             is_decode=True,
@@ -786,6 +845,7 @@ class Engine:
             return_aux_hidden=use_aux,
             return_final_hidden=self.lm_head_cpu_rescore,
             argmax_ids_out=self._verify_ids if use_fast_argmax else None,
+            topk_out=(self._verify_topk_vals, self._verify_topk_ids) if use_fast_topk_rescore else None,
         )
         if use_aux:
             logits, final_hidden, taps = out
@@ -796,7 +856,10 @@ class Engine:
             logits = out
             final_hidden = None
             taps = ()
-        if self.lm_head_cpu_rescore:
+        if use_fast_topk_rescore:
+            ttnn.copy(final_hidden, self._verify_final_hidden)
+            ttnn.deallocate(final_hidden)
+        elif self.lm_head_cpu_rescore:
             topk_vals, topk_ids, _ = device_chunked_topk(logits, self.model.vocab_size)
             ttnn.deallocate(logits)
             if self._verify_topk_vals is None:
@@ -924,18 +987,24 @@ class Engine:
     def _read_verify_top1(self, count: int) -> list[int]:
         if not self.lm_head_cpu_rescore:
             return self._read_ids(self._verify_ids, count)
-        # Read BF16 tensors before UINT16 top-k indices (Blackhole ttnn 0.84.0 readback rule).
         hidden_host = ttnn.to_torch(self._verify_final_hidden)[0, 0, :count].float()
-        vals_host = ttnn.to_torch(self._verify_topk_vals)[0, 0, :count]
-        ids_host = ttnn.to_torch(self._verify_topk_ids)[0, 0, :count]
-        _, cand_ids = merge_chunked_topk(
-            vals_host,
-            ids_host,
-            self._verify_topk_offsets,
-            vocab_size=self.model.vocab_size,
-            k=self.lm_head_rescore_k,
-            k_chunk=TOPK_PER_CHUNK,
-        )
+        if int(self._verify_topk_ids.shape[2]) == 1 and int(self._verify_topk_ids.shape[3]) % 16 == 0:
+            n_rows = int(self._verify_topk_ids.shape[3]) // 16
+            cand_ids = ttnn.to_torch(self._verify_topk_ids).reshape(n_rows, 16)[:count, : self.lm_head_rescore_k].to(
+                torch.int64
+            )
+        else:
+            # Read BF16 tensors before UINT16 top-k indices (Blackhole ttnn 0.84.0 readback rule).
+            vals_host = ttnn.to_torch(self._verify_topk_vals)[0, 0, :count]
+            ids_host = ttnn.to_torch(self._verify_topk_ids)[0, 0, :count]
+            _, cand_ids = merge_chunked_topk(
+                vals_host,
+                ids_host,
+                self._verify_topk_offsets,
+                vocab_size=self.model.vocab_size,
+                k=self.lm_head_rescore_k,
+                k_chunk=TOPK_PER_CHUNK,
+            )
         unique_ids, inv = torch.unique(cand_ids.reshape(-1), return_inverse=True)
         if self._lm_head_weight_cpu is not None:
             cand_w = self._lm_head_weight_cpu.index_select(0, unique_ids).float()

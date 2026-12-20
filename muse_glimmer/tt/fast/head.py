@@ -154,7 +154,7 @@ class FastHead:
 
         n_tiles = self.padded_vocab // 32
         columns = stream_columns(n_tiles, p.cores_per_bank)
-        cores = stream_workers(device, p.cores_per_bank)
+        cores = stream_workers(device, p.cores_per_bank, east_of_dram=True)
         self.workers = []
         for b, (cols, bank_cores) in enumerate(zip(columns, cores)):
             run = 0
@@ -165,12 +165,15 @@ class FastHead:
         self.workers.sort(key=lambda item: item[0])
         self.core_set = row_ranges([c for _, c, _ in self.workers])
         self._progs: dict[tuple, CachedProgram] = {}
-        # Tiny dummy tensors used when write_logits=False / argmax=False so TensorAccessorArgs always has valid descriptors
+        # Tiny dummy tensors used when write_logits=False / argmax=False / topk=0
         self._dummy_out = ttnn.empty(
             [1, 1, 32, 32], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=DRAM
         )
         self._dummy_ids = ttnn.empty(
             [1, 1, 1, 32], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM
+        )
+        self._dummy_vals = ttnn.empty(
+            [1, 1, 1, 32], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM
         )
 
     def _build_program(
@@ -178,24 +181,30 @@ class FastHead:
         x: ttnn.Tensor,
         out: ttnn.Tensor,
         ids: ttnn.Tensor | None,
+        vals: ttnn.Tensor | None,
         *,
         rows: int,
         write_logits: bool,
         out_bf16: bool,
         pad_zero: bool,
+        topk: int = 0,
     ) -> ttnn.ProgramDescriptor:
         p = self.preset
         cs = self.core_set
         n_workers = len(self.workers)
         gather = self.device.worker_core_from_logical_core(self.workers[0][1])
-        argmax = ids is not None
+        argmax = ids is not None and topk == 0
+        x_is_dram = x.memory_config().buffer_type == ttnn.BufferType.DRAM
         th = 16 if rows <= 16 else 32
-        slot_bytes = ((rows * 8 + 15) // 16) * 16
+        slot_bytes = (((rows * topk * 8 + 15) // 16) * 16) if topk > 0 else (((rows * 8 + 15) // 16) * 16)
         has_softcap = self.logit_softcap > 0.0
         inv_cap_val = (self.output_multiplier / self.logit_softcap) if has_softcap else self.output_multiplier
         cap_val = self.logit_softcap if has_softcap else 1.0
         neg_cap_val = -self.logit_softcap if has_softcap else -1e9
         neg_cap_bits = bf16_bits(neg_cap_val) if out_bf16 else f32_bits(neg_cap_val)
+
+        ids_t = ids if ids is not None else self._dummy_ids
+        vals_t = vals if vals is not None else self._dummy_vals
 
         common = [
             ("kt", self.k_tiles),
@@ -209,12 +218,14 @@ class FastHead:
             int(self.weight.buffer_address()),
             int(out.buffer_address()),
             int(x.buffer_address()),
-            int(ids.buffer_address()) if argmax else 0,
+            int(ids_t.buffer_address()),
+            int(vals_t.buffer_address()),
         ]
         brisc_ct = (
             list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
             + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
-            + list(ttnn.TensorAccessorArgs(ids if argmax else self._dummy_ids).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(ids_t).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(vals_t).get_compile_time_args())
         )
 
         compute = ttnn.ComputeConfigDescriptor(
@@ -230,19 +241,23 @@ class FastHead:
                 ("in1_tile_bytes", self.tile_bytes),
                 ("slots", p.slots),
                 ("outstanding", p.outstanding),
+                ("x_is_dram", int(x_is_dram)),
             ],
             brisc_named_ct=common
             + [
                 ("valid", self.vocab_size),
                 ("argmax", int(argmax)),
+                ("topk", int(topk)),
                 ("write_logits", int(write_logits)),
                 ("out_bf16", int(out_bf16)),
                 ("pad_zero", int(pad_zero)),
+                ("x_is_dram", int(x_is_dram)),
                 ("neg_cap_bits", neg_cap_bits),
                 ("workers", n_workers),
                 ("gather_x", int(gather.x)),
                 ("gather_y", int(gather.y)),
-                ("ids_page", int(ids.padded_shape[-1]) * 4 if argmax else 4),
+                ("ids_page", int(ids_t.padded_shape[-1]) * 4),
+                ("vals_page", int(vals_t.padded_shape[-1]) * 2),
             ],
             trisc_named_ct=common
             + [
@@ -275,8 +290,10 @@ class FastHead:
             cb(1, self.weight.dtype, self.tile_bytes, p.slots * p.kb * p.w, 32),
             cb(16, out_dtype, out_page, 2 * p.w, th),
         ]
+        if x_is_dram:
+            cbs.append(cb(3, ttnn.bfloat16, th * 64, 1, th))
         sems = []
-        if argmax:
+        if argmax or topk > 0:
             cbs.append(cb(4, ttnn.uint32, slot_bytes * n_workers, 1))
             cbs.append(cb(5, ttnn.uint32, slot_bytes, 1))
             sems.append(ttnn.SemaphoreDescriptor(id=0, core_ranges=cs, initial_value=0))
@@ -286,14 +303,48 @@ class FastHead:
         """Compute softcapped logits in L1 and write per-row uint32 argmax into `ids` (zero logit DRAM write)."""
         if not 1 <= rows <= 32:
             raise ValueError(f"FastHead.argmax_only supports 1 <= rows <= 32, got {rows}")
-        key = (rows, True, False, False, False, str(x.memory_config()))
+        key = (rows, True, 0, False, False, False, str(x.memory_config()))
         self._progs.setdefault(key, CachedProgram()).run(
-            [x, self.weight, self._dummy_out, ids],
+            [x, self.weight, self._dummy_out, ids, self._dummy_vals],
             lambda: self._build_program(
-                x, self._dummy_out, ids, rows=rows, write_logits=False, out_bf16=False, pad_zero=False
+                x, self._dummy_out, ids, None, rows=rows, write_logits=False, out_bf16=False, pad_zero=False, topk=0
             ),
         )
         return ids
+
+    def topk16(
+        self,
+        x: ttnn.Tensor,
+        *,
+        rows: int = 16,
+        vals: ttnn.Tensor | None = None,
+        ids: ttnn.Tensor | None = None,
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """Compute softcapped BF16 logits in L1 and emit exact per-row global top-16 (vals, ids)
+        directly from BRISC with zero 13 MB logit DRAM write and zero device_chunked_topk.
+
+        Returns:
+            vals: [1, 1, 1, rows * 16] ROW_MAJOR BF16 (descending per row)
+            ids:  [1, 1, 1, rows * 16] ROW_MAJOR uint32 (vocab indices)
+        """
+        if not 1 <= rows <= 32:
+            raise ValueError(f"FastHead.topk16 supports 1 <= rows <= 32, got {rows}")
+        if vals is None:
+            vals = ttnn.empty(
+                [1, 1, 1, rows * 16], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM
+            )
+        if ids is None:
+            ids = ttnn.empty(
+                [1, 1, 1, rows * 16], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM
+            )
+        key = (rows, False, 16, False, True, False, str(x.memory_config()))
+        self._progs.setdefault(key, CachedProgram()).run(
+            [x, self.weight, self._dummy_out, ids, vals],
+            lambda: self._build_program(
+                x, self._dummy_out, ids, vals, rows=rows, write_logits=False, out_bf16=True, pad_zero=False, topk=16
+            ),
+        )
+        return vals, ids
 
     def logits(
         self,
@@ -321,12 +372,12 @@ class FastHead:
                 device=self.device,
                 memory_config=DRAM,
             )
-        tensors = [x, self.weight, out] + ([ids] if ids is not None else [])
-        key = (rows, ids is not None, True, out_bf16, do_pad_zero, str(x.memory_config()))
+        tensors = [x, self.weight, out] + ([ids] if ids is not None else [self._dummy_ids]) + [self._dummy_vals]
+        key = (rows, ids is not None, 0, True, out_bf16, do_pad_zero, str(x.memory_config()))
         self._progs.setdefault(key, CachedProgram()).run(
             tensors,
             lambda: self._build_program(
-                x, out, ids, rows=rows, write_logits=True, out_bf16=out_bf16, pad_zero=do_pad_zero
+                x, out, ids, None, rows=rows, write_logits=True, out_bf16=out_bf16, pad_zero=do_pad_zero, topk=0
             ),
         )
         return out

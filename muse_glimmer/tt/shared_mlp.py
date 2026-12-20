@@ -170,23 +170,20 @@ class SharedMLP:
                 output = self.stream_down(intermediate, rows=rows, x_first=True)
                 intermediate.deallocate(True)
                 return output
-            # Prefill path: bit-exact on-device tile unstream -> stock 2D multicast SwiGLU (3.40 ms/layer on p150a)
-            # or opt-in fused FP32-acc prefill_glu (MUSE_PREFILL_GLU=1) -> immediate free.
-            gate_w, up_w = self.unstream_gate_up()
-            use_prefill_glu = os.getenv("MUSE_PREFILL_GLU", "0") == "1" and m_dim >= 256
+            # Prefill path: direct-stream BF16-acc fused prefill_glu (reads gate_up_stream directly
+            # with zero unstream_gate_up copy; 3.10 ms/layer vs 4.32 ms in v8 = -63 ms/chunk across 52L).
+            use_prefill_glu = os.getenv("MUSE_PREFILL_GLU", "1") == "1" and m_dim >= 256
             intermediate = None
             if use_prefill_glu:
                 intermediate = prefill_glu_mlp(
                     hidden_states,
-                    gate_w,
-                    up_w,
+                    self.gate_up_stream,
                     math_fidelity=self.compute_kernel_config.math_fidelity,
-                    mode=os.getenv("MUSE_PREFILL_GLU_MODE", "exact"),
+                    mode=os.getenv("MUSE_PREFILL_GLU_MODE", "bf16"),
+                    stream_group_w=self.stream_gate_up.preset.w,
                 )
-            if intermediate is not None:
-                gate_w.deallocate(True)
-                up_w.deallocate(True)
-            else:
+            if intermediate is None:
+                gate_w, up_w = self.unstream_gate_up()
                 gate_up_pc = prefill_2d_program_config(
                     self.device, m_dim, self.hidden_size, self.intermediate_size, gate_w.dtype
                 )

@@ -1123,3 +1123,281 @@ def test_prefill_glu_mlp_parity(mesh_device):
     assert ok, f"prefill_glu_mlp PCC={pcc:.6f}"
     for t in (x_tt, wg_tt, wu_tt, fused_tt, g_tt, u_tt, ref_tt):
         ttnn.deallocate(t)
+
+
+def test_v9_stream_matmul_xcoop_splitnoc_colscale(mesh_device):
+    """Verify v9 StreamDecodeMatmul upgrades: x_coop=True, split_noc=True, east_of_dram, and fused col_scale."""
+    torch.manual_seed(201)
+    k_dim, n_dim, rows = 512, 1024, 16
+    x_valid = torch.randn(rows, k_dim, dtype=torch.bfloat16) * 0.5
+    x_pad = torch.nn.functional.pad(x_valid, (0, 0, 0, 32 - rows))
+    w = torch.randn(k_dim, n_dim, dtype=torch.bfloat16) * 0.1
+    scale = (torch.rand(1, 1, 1, n_dim, dtype=torch.bfloat16) * 1.5 + 0.25).contiguous()
+
+    preset_coop = Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, x_coop=True)
+    preset_split = Preset(cores_per_bank=2, w=4, kb=8, slots=3, outstanding=2, x_coop=True, split_noc=True)
+
+    x_tt = ttnn.from_torch(
+        x_pad.reshape(1, 1, 32, k_dim),
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    scale_tt = ttnn.from_torch(
+        scale,
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    w_tt = ttnn.from_torch(
+        stream_weight_torch(w, preset_coop),
+        device=mesh_device,
+        dtype=ttnn.bfloat4_b,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    w_std_tt = StreamUnstreamer(mesh_device, w_tt, preset_coop)()
+    w_q = ttnn.to_torch(w_std_tt)[0, 0].float()
+    ref = x_valid.float() @ w_q
+    ref_scaled = ref * scale[0, 0, 0].float()
+
+    op_coop = StreamDecodeMatmul(mesh_device, w_tt, preset_coop, pad_zero=True)
+    y_coop = op_coop(x_tt, rows=rows)
+    ok_c, pcc_c = comp_pcc(ref, ttnn.to_torch(y_coop)[0, 0, :rows].float(), 0.999)
+    assert ok_c, f"x_coop PCC={pcc_c:.6f}"
+
+    op_split = StreamDecodeMatmul(mesh_device, w_tt, preset_split, pad_zero=True)
+    y_split = op_split(x_tt, rows=rows)
+    ok_s, pcc_s = comp_pcc(ref, ttnn.to_torch(y_split)[0, 0, :rows].float(), 0.999)
+    assert ok_s, f"split_noc PCC={pcc_s:.6f}"
+
+    op_scaled = StreamDecodeMatmul(mesh_device, w_tt, preset_coop, pad_zero=True, col_scale=scale_tt)
+    y_scaled = op_scaled(x_tt, rows=rows)
+    ok_sc, pcc_sc = comp_pcc(ref_scaled, ttnn.to_torch(y_scaled)[0, 0, :rows].float(), 0.999)
+    assert ok_sc, f"col_scale PCC={pcc_sc:.6f}"
+
+    for t in (x_tt, scale_tt, w_tt, w_std_tt, y_coop, y_split, y_scaled):
+        ttnn.deallocate(t)
+
+
+def test_v9_fast_rmsnorm_48core_and_hadamard32(mesh_device):
+    """Verify 48-core (cpb=6) 2-level FastRMSNormOp + fused online H_32 Walsh-Hadamard transform."""
+    from muse_glimmer.tt.fast import FastRMSNormOp
+
+    torch.manual_seed(202)
+    h = 6656
+    eps = 1e-5
+    sub = torch.randn(1, 1, 32, h, dtype=torch.bfloat16) * 1.2
+    x = torch.randn(1, 1, 32, h, dtype=torch.bfloat16) * 0.9
+    w1 = (torch.randn(1, 1, 1, h, dtype=torch.bfloat16) * 0.2 + 1.0).contiguous()
+    w2 = (torch.randn(1, 1, 1, h, dtype=torch.bfloat16) * 0.2 + 1.0).contiguous()
+
+    # Exact H_32 / sqrt(32) orthogonal matrix
+    h_mat = torch.tensor([[1.0]], dtype=torch.float32)
+    for _ in range(5):
+        h_mat = torch.cat([torch.cat([h_mat, h_mat], dim=1), torch.cat([h_mat, -h_mat], dim=1)], dim=0)
+    h_mat = h_mat / (32.0**0.5)
+
+    def rms(t, w):
+        tf = t.float()
+        return tf * torch.rsqrt(tf.square().mean(dim=-1, keepdim=True) + eps) * w.float()
+
+    ref_x = x.float() + rms(sub, w1)
+    ref_n = rms(ref_x, w2)
+    ref_n_had = (ref_n.reshape(1, 1, 32, h // 32, 32) @ h_mat).reshape(1, 1, 32, h)
+
+    sub_tt = ttnn.from_torch(sub, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    x_tt = ttnn.from_torch(x, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    w1_tt = ttnn.from_torch(w1, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    w2_tt = ttnn.from_torch(w2, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    op = FastRMSNormOp(mesh_device, h, eps, eps, fused=True, cores_per_bank=6, hadamard_32=True)
+    ox_tt, on_tt = op(sub_tt, w1_tt, x=x_tt, w2=w2_tt)
+    ok_x, pcc_x = comp_pcc(ref_x, ttnn.to_torch(ox_tt).float(), 0.9999)
+    ok_n, pcc_n = comp_pcc(ref_n_had, ttnn.to_torch(on_tt).float(), 0.9999)
+    assert ok_x, f"48-core FastRMSNorm x PCC={pcc_x:.6f}"
+    assert ok_n, f"48-core FastRMSNorm H_32 norm PCC={pcc_n:.6f}"
+
+    for t in (sub_tt, x_tt, w1_tt, w2_tt, ox_tt, on_tt):
+        ttnn.deallocate(t)
+
+
+@pytest.mark.parametrize("rows", [16, 32], ids=["r16", "r32"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b], ids=["bfp8", "bfp4"])
+def test_v9_fast_head_topk16_bit_exact(mesh_device, rows, dtype):
+    """Verify in-kernel FastHead.topk16 exact values & indices against FastHead.logits + torch.topk."""
+    torch.manual_seed(203 + rows)
+    k_dim, vocab = 512, 1029  # unaligned vocab to verify boundary clamp
+    x_valid = torch.randn(rows, k_dim, dtype=torch.bfloat16) * 0.7
+    x_pad = torch.nn.functional.pad(x_valid, (0, 0, 0, 32 - rows))
+    w_vh = torch.randn(vocab, k_dim, dtype=torch.bfloat16) * 0.2
+
+    preset = choose_head_preset(k_dim, vocab, dtype)
+    w_tt = ttnn.from_torch(
+        head_weight_torch(w_vh, preset),
+        device=mesh_device,
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    x_tt = ttnn.from_torch(
+        x_pad.reshape(1, 1, 32, k_dim),
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    head = FastHead(mesh_device, w_tt, preset, vocab_size=vocab, output_multiplier=0.196, logit_softcap=20.0)
+
+    vals_tt = ttnn.from_torch(torch.zeros(1, 1, 1, 512, dtype=torch.bfloat16), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    ids_tt = ttnn.from_torch(torch.zeros(1, 1, 1, 512, dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    head.topk16(x_tt, rows=rows, vals=vals_tt, ids=ids_tt)
+
+    lg_tt = head.logits(x_tt, rows=rows, out_dtype=ttnn.bfloat16)
+    lg = ttnn.to_torch(lg_tt)[0, 0, :rows, :vocab].float()
+    ref_vals, _ = torch.topk(lg, 16, dim=-1, largest=True, sorted=True)
+
+    got_vals = ttnn.to_torch(vals_tt).reshape(-1)[: rows * 16].reshape(rows, 16).float()
+    got_ids = ttnn.to_torch(ids_tt).reshape(-1)[: rows * 16].reshape(rows, 16).to(torch.int64)
+    assert (got_ids >= 0).all() and (got_ids < vocab).all()
+    assert (got_vals - ref_vals).abs().max().item() == 0.0, "FastHead.topk16 values diverged from exact BF16 topk"
+    gathered = torch.gather(lg, 1, got_ids)
+    assert (gathered - got_vals).abs().max().item() == 0.0, "FastHead.topk16 indices do not match values"
+
+    for t in (w_tt, x_tt, vals_tt, ids_tt, lg_tt):
+        ttnn.deallocate(t)
+
+
+def test_v9_dflash_attn_prep_kv_and_sdpa(mesh_device):
+    """Verify fused FastDFlashAttnPrepKvOp and KC=4 FastDFlashSdpaOp across dynamic valid_len values."""
+    from muse_glimmer.tt.dflash2.rope import build_rope_cache
+    from muse_glimmer.tt.fast import FastDFlashAttnPrepKvOp, FastDFlashSdpaOp
+
+    torch.manual_seed(204)
+    hq, hkv, hd, cap, blk, eps = 32, 8, 128, 256, 16, 1e-5
+    qkv_dim = (hq + 2 * hkv) * hd
+    k_cache = ttnn.from_torch(torch.randn(1, hkv, cap, hd, dtype=torch.bfloat16) * 0.25, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    v_cache = ttnn.from_torch(torch.randn(1, hkv, cap, hd, dtype=torch.bfloat16) * 0.25, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    qn_w = (torch.randn(1, 1, 1, hd, dtype=torch.bfloat16) * 0.2 + 1.0).contiguous()
+    kn_w = (torch.randn(1, 1, 1, hd, dtype=torch.bfloat16) * 0.2 + 1.0).contiguous()
+    qn_tt = ttnn.from_torch(qn_w, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    kn_tt = ttnn.from_torch(kn_w, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+    cos_full, sin_full = build_rope_cache(torch.arange(cap).unsqueeze(0), hd, 500000.0)
+    cos_tt = ttnn.from_torch(cos_full[:, :32].unsqueeze(0).contiguous(), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    sin_tt = ttnn.from_torch(sin_full[:, :32].unsqueeze(0).contiguous(), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+    prep = FastDFlashAttnPrepKvOp(
+        mesh_device, num_q_heads=hq, num_kv_heads=hkv, head_dim=hd, capacity=cap, eps=eps, block=blk, kv_only=False
+    )
+    sdpa = FastDFlashSdpaOp(mesh_device, num_q_heads=hq, num_kv_heads=hkv, head_dim=hd, capacity=cap, block=blk)
+
+    valid_len = 145
+    qkv_host = torch.randn(1, 1, 32, qkv_dim, dtype=torch.bfloat16) * 0.4
+    qkv_tt = ttnn.from_torch(qkv_host, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    pos = torch.arange(valid_len - blk, valid_len, dtype=torch.int32).reshape(1, blk)
+    pos_tt = ttnn.from_torch(pos, device=mesh_device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    meta_tt = ttnn.from_torch(torch.tensor([[valid_len] + [0] * 15], dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    q_tt = prep(qkv_tt, kn_tt, k_cache, v_cache, pos_tt, q_norm=qn_tt, cos_q=cos_tt, sin_q=sin_tt)
+    out_tt = sdpa(q_tt, k_cache, v_cache, meta_tt)
+
+    # PyTorch reference against updated k_cache/v_cache
+    q_got = ttnn.to_torch(q_tt)[:, :, :blk, :].float()
+    k_ref = ttnn.to_torch(k_cache)[:, :, :valid_len, :].float().repeat_interleave(hq // hkv, dim=1)
+    v_ref = ttnn.to_torch(v_cache)[:, :, :valid_len, :].float().repeat_interleave(hq // hkv, dim=1)
+    scores = torch.matmul(q_got, k_ref.transpose(-2, -1)) * (hd**-0.5)
+    ref_out = torch.matmul(torch.softmax(scores, dim=-1), v_ref).transpose(1, 2).reshape(blk, hq * hd)
+
+    got_out = ttnn.to_torch(out_tt)[0, 0].float()
+    ok, pcc = comp_pcc(ref_out, got_out[:blk], 0.9995)
+    assert ok, f"FastDFlashSdpaOp vlen={valid_len} PCC={pcc:.6f}"
+    assert torch.all(got_out[blk:] == 0.0), "FastDFlashSdpaOp must zero rows >= block_rows"
+
+    for t in (k_cache, v_cache, qn_tt, kn_tt, cos_tt, sin_tt, qkv_tt, pos_tt, meta_tt, q_tt, out_tt):
+        ttnn.deallocate(t)
+
+
+def test_v9_prefill_glu_direct_stream_bf16(mesh_device):
+    """Verify v9 BF16-acc prefill_glu_mlp reading gate_up_stream directly (W_LAYOUT == 2, zero unstream)."""
+    from muse_glimmer.tt.fast import prefill_glu_mlp
+
+    torch.manual_seed(205)
+    M, K, N = 512, 512, 1024
+    x_host = torch.randn(1, 1, M, K, dtype=torch.bfloat16) * 0.25
+    wg_host = torch.randn(K, N, dtype=torch.bfloat16) * 0.1
+    wu_host = torch.randn(K, N, dtype=torch.bfloat16) * 0.1
+
+    preset = choose_preset_for_shape(K, N, glu=True)
+    w_stream_tt = ttnn.from_torch(
+        stream_weight_torch(wg_host, preset, w3=wu_host),
+        device=mesh_device,
+        dtype=ttnn.bfloat4_b,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    x_tt = ttnn.from_torch(
+        x_host, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    fused_tt = prefill_glu_mlp(
+        x_tt, w_stream_tt, None, math_fidelity=ttnn.MathFidelity.LoFi, mode="bf16", stream_group_w=preset.w
+    )
+    assert fused_tt is not None, "Direct-stream BF16 prefill_glu_mlp returned None"
+
+    wg_tt, wu_tt = StreamUnstreamer(mesh_device, w_stream_tt, preset)()
+    ref = torch.nn.functional.silu(x_host[0, 0].float() @ ttnn.to_torch(wg_tt)[0, 0].float()) * (
+        x_host[0, 0].float() @ ttnn.to_torch(wu_tt)[0, 0].float()
+    )
+    ok, pcc = comp_pcc(ref, ttnn.to_torch(fused_tt)[0, 0].float(), 0.999)
+    assert ok, f"Direct-stream BF16 prefill_glu_mlp PCC={pcc:.6f}"
+
+    for t in (w_stream_tt, x_tt, fused_tt, wg_tt, wu_tt):
+        ttnn.deallocate(t)
+
+
+def test_v9_fast_attn_prep_kv_batched_scatter(mesh_device):
+    """Verify FastAttnPrepKvOp tree_mode=3 (multi-slot independent physical page KV scatter for B=6 users)."""
+    from muse_glimmer.tt.fast import FastAttnPrepKvOp
+
+    torch.manual_seed(206)
+    hq, hkv, hd, eps = 32, 2, 128, 1e-5
+    qkv_dim = (hq + 2 * hkv) * hd
+    gate_dim = hq * hd
+    num_pages = 16
+    B = 6
+
+    qg_host = torch.randn(1, 1, 32, qkv_dim + gate_dim, dtype=torch.bfloat16) * 0.4
+    qg_tt = ttnn.from_torch(qg_host, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    k_cache = ttnn.from_torch(torch.zeros(num_pages, hkv, 64, hd, dtype=torch.bfloat16), device=mesh_device, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    v_cache = ttnn.from_torch(torch.zeros(num_pages, hkv, 64, hd, dtype=torch.bfloat16), device=mesh_device, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    op = FastAttnPrepKvOp(mesh_device, num_q_heads=hq, num_kv_heads=hkv, head_dim=hd, eps=eps, has_rope=False)
+
+    # Scatter 6 users to 6 disjoint (phys_page, slot_in_page) locations spanning both half-tiles (0..31 and 32..63)
+    targets = [(1, 5), (3, 37), (6, 0), (8, 63), (11, 31), (14, 32)]
+    meta = [0xFFFFFFFF] * 64
+    for r, (pg, slot) in enumerate(targets):
+        meta[2 * r] = pg
+        meta[2 * r + 1] = slot
+    meta_tt = ttnn.from_torch(torch.tensor([meta], dtype=torch.int64).to(torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    q_out = op(qg_tt, k_cache, v_cache, meta_tt, real_p=B, tree_mode=3)
+    kc_host = ttnn.to_torch(k_cache).float()
+    vc_host = ttnn.to_torch(v_cache).float()
+
+    def rms(x):
+        xf = x.float()
+        return xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
+
+    k_ref = rms(qg_host[0, 0, :B, hq * hd : (hq + hkv) * hd].reshape(B, hkv, hd))
+    v_ref = qg_host[0, 0, :B, (hq + hkv) * hd : qkv_dim].reshape(B, hkv, hd).float()
+    for r, (pg, slot) in enumerate(targets):
+        ok_k, pcc_k = comp_pcc(k_ref[r], kc_host[pg, :, slot, :], 0.995)
+        ok_v, pcc_v = comp_pcc(v_ref[r], vc_host[pg, :, slot, :], 0.96)
+        assert ok_k, f"Batched scatter slot {r} (pg={pg}, slot={slot}) K PCC={pcc_k:.6f}"
+        assert ok_v, f"Batched scatter slot {r} (pg={pg}, slot={slot}) V PCC={pcc_v:.6f}"
+
+    for t in (qg_tt, k_cache, v_cache, meta_tt, q_out):
+        ttnn.deallocate(t)
