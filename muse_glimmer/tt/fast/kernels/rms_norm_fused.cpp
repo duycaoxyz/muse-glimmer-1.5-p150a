@@ -6,6 +6,8 @@
 //   - fused == 0: out_norm = RMSNorm(sub, w1, eps1)
 //   - fused == 1: out_x    = x + RMSNorm(sub, w1, eps1)
 //                 out_norm = RMSNorm(out_x, w2, eps2)
+//   - fused == 2: out_x    = x + sub
+//                 out_norm = RMSNorm(out_x, w2, eps2)
 //
 // Each core b in [0, num_cores) sits adjacent to DRAM bank b and owns tiles
 // t = b, b + num_cores, ... so all DRAM reads/writes stay local to bank b on NOC0.
@@ -91,10 +93,12 @@ void kernel_main() {
     cb_push_back(cb_sub, ntiles);
 
     // Read w1 (and x, w2 if fused) while Pass 1 computes
-    cb_reserve_back(cb_w1, ntiles);
-    uint32_t w1_ptr = get_write_ptr(cb_w1);
-    for (uint32_t i = 0; i < ntiles; ++i) {
-        noc_async_read_page(start_tile + i * stride, w1_acc, w1_ptr + i * 2048);
+    if constexpr (fused != 2) {
+        cb_reserve_back(cb_w1, ntiles);
+        uint32_t w1_ptr = get_write_ptr(cb_w1);
+        for (uint32_t i = 0; i < ntiles; ++i) {
+            noc_async_read_page(start_tile + i * stride, w1_acc, w1_ptr + i * 2048);
+        }
     }
     if constexpr (fused != 0) {
         cb_reserve_back(cb_x, ntiles);
@@ -109,7 +113,9 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier();
-    cb_push_back(cb_w1, ntiles);
+    if constexpr (fused != 2) {
+        cb_push_back(cb_w1, ntiles);
+    }
     if constexpr (fused != 0) {
         cb_push_back(cb_x, ntiles);
         cb_push_back(cb_w2, ntiles);
@@ -176,8 +182,10 @@ void kernel_main() {
         }
     };
 
-    // Pass 1 reduction
-    exchange_inv_rms();
+    // Pass 1 reduction (skipped in fused == 2 Add+PreNorm mode)
+    if constexpr (fused != 2) {
+        exchange_inv_rms();
+    }
 
     if constexpr (fused != 0) {
         // Wait for x_new and issue DRAM writes asynchronously while Pass 2 reduction runs
@@ -323,37 +331,16 @@ void kernel_main() {
         cb_pop_front(cb_tmp, ntiles);
     };
 
-    // Pass 1: sum_sq(sub) -> inv_rms1
-    cb_wait_front(cb_sub, ntiles);
-    compute_partial_sum_sq(cb_sub);
-    finalize_inv_rms_core0(eps1_bits);
-
-    cb_wait_front(cb_inv, 1);
-    cb_wait_front(cb_w1, ntiles);
-
-    if constexpr (fused == 0) {
-        apply_norm(cb_sub, cb_w1, cb_out);
-        cb_pop_front(cb_inv, 1);
-        cb_pop_front(cb_sub, ntiles);
-        cb_pop_front(cb_w1, ntiles);
-    } else {
-        // Fused Pass 2: cb_tmp2 = RMSNorm(sub, w1, eps1), cb_xnew = x + cb_tmp2
-        apply_norm(cb_sub, cb_w1, cb_tmp2);
-        cb_pop_front(cb_inv, 1);
-        cb_pop_front(cb_sub, ntiles);
-        cb_pop_front(cb_w1, ntiles);
-
-        cb_wait_front(cb_x, ntiles);
-        cb_wait_front(cb_tmp2, ntiles);
-        reconfig_data_format(cb_x, cb_tmp2);
+    auto add_to_xnew = [&](uint32_t a_cb, uint32_t b_cb) {
+        reconfig_data_format(a_cb, b_cb);
         pack_reconfig_data_format(cb_xnew);
-        add_init(cb_x, cb_tmp2, /*acc_to_dest=*/false);
+        add_init(a_cb, b_cb, /*acc_to_dest=*/false);
         cb_reserve_back(cb_xnew, ntiles);
         for (uint32_t t = 0; t < ntiles; t += 4) {
             const uint32_t b = (ntiles - t >= 4) ? 4 : (ntiles - t);
             tile_regs_acquire();
             for (uint32_t i = 0; i < b; ++i) {
-                add_tiles(cb_x, cb_tmp2, t + i, t + i, i);
+                add_tiles(a_cb, b_cb, t + i, t + i, i);
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -363,15 +350,55 @@ void kernel_main() {
             tile_regs_release();
         }
         cb_push_back(cb_xnew, ntiles);
-        cb_pop_front(cb_x, ntiles);
-        cb_pop_front(cb_tmp2, ntiles);
+        cb_pop_front(a_cb, ntiles);
+        cb_pop_front(b_cb, ntiles);
+    };
 
-        // Pass 2b: sum_sq(x_new) directly from L1 -> inv_rms2
+    if constexpr (fused == 0) {
+        cb_wait_front(cb_sub, ntiles);
+        compute_partial_sum_sq(cb_sub);
+        finalize_inv_rms_core0(eps1_bits);
+        cb_wait_front(cb_inv, 1);
+        cb_wait_front(cb_w1, ntiles);
+        apply_norm(cb_sub, cb_w1, cb_out);
+        cb_pop_front(cb_inv, 1);
+        cb_pop_front(cb_sub, ntiles);
+        cb_pop_front(cb_w1, ntiles);
+    } else if constexpr (fused == 1) {
+        // Pass 1: RMSNorm(sub, w1, eps1) -> cb_tmp2
+        cb_wait_front(cb_sub, ntiles);
+        compute_partial_sum_sq(cb_sub);
+        finalize_inv_rms_core0(eps1_bits);
+        cb_wait_front(cb_inv, 1);
+        cb_wait_front(cb_w1, ntiles);
+        apply_norm(cb_sub, cb_w1, cb_tmp2);
+        cb_pop_front(cb_inv, 1);
+        cb_pop_front(cb_sub, ntiles);
+        cb_pop_front(cb_w1, ntiles);
+
+        // Residual add: cb_xnew = x + cb_tmp2
+        cb_wait_front(cb_x, ntiles);
+        cb_wait_front(cb_tmp2, ntiles);
+        add_to_xnew(cb_x, cb_tmp2);
+
+        // Pass 2: RMSNorm(x_new, w2, eps2) -> cb_out
         cb_wait_front(cb_xnew, ntiles);
         compute_partial_sum_sq(cb_xnew);
         finalize_inv_rms_core0(eps2_bits);
+        cb_wait_front(cb_inv, 1);
+        cb_wait_front(cb_w2, ntiles);
+        apply_norm(cb_xnew, cb_w2, cb_out);
+        cb_pop_front(cb_inv, 1);
+        cb_pop_front(cb_w2, ntiles);
+    } else {
+        // fused == 2: Add + PreNorm (cb_xnew = x + sub, out_norm = RMSNorm(x_new, w2, eps2))
+        cb_wait_front(cb_sub, ntiles);
+        cb_wait_front(cb_x, ntiles);
+        add_to_xnew(cb_x, cb_sub);
 
-        // Pass 3: out_norm = RMSNorm(x_new, w2, eps2)
+        cb_wait_front(cb_xnew, ntiles);
+        compute_partial_sum_sq(cb_xnew);
+        finalize_inv_rms_core0(eps2_bits);
         cb_wait_front(cb_inv, 1);
         cb_wait_front(cb_w2, ntiles);
         apply_norm(cb_xnew, cb_w2, cb_out);

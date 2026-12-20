@@ -123,13 +123,15 @@ def prefill_forward(
         )
     if k.dtype != cache_k.dtype:
         k_fill = ttnn.typecast(k, cache_k.dtype)
-        v_fill = ttnn.typecast(v, cache_v.dtype)
         _paged_fill(cache_k, k_fill, page_table, chunk_start, logical_length)
-        _paged_fill(cache_v, v_fill, page_table, chunk_start, logical_length)
         k_fill.deallocate(True)
-        v_fill.deallocate(True)
     else:
         _paged_fill(cache_k, k, page_table, chunk_start, logical_length)
+    if v.dtype != cache_v.dtype:
+        v_fill = ttnn.typecast(v, cache_v.dtype)
+        _paged_fill(cache_v, v_fill, page_table, chunk_start, logical_length)
+        v_fill.deallocate(True)
+    else:
         _paged_fill(cache_v, v, page_table, chunk_start, logical_length)
 
     next_tail = None

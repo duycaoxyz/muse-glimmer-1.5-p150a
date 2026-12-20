@@ -39,13 +39,17 @@ def init_kv_cache(
         raise ValueError("Muse Glimmer supports one device only")
     if max_seq_len % block_size:
         raise ValueError(f"max_seq_len must be divisible by the KV page size ({block_size})")
+    if isinstance(cache_dtype, tuple):
+        k_dtype, v_dtype = cache_dtype
+    else:
+        k_dtype = v_dtype = cache_dtype
     pages = int(num_pages) if num_pages else (max_seq_len // block_size)
     shape = [pages, config.num_key_value_heads, block_size, config.head_dim]
 
-    def allocate():
+    def allocate(dtype):
         tensor = ttnn.allocate_tensor_on_device(
             ttnn.Shape(shape),
-            cache_dtype,
+            dtype,
             ttnn.TILE_LAYOUT,
             device,
             ttnn.DRAM_MEMORY_CONFIG,
@@ -53,4 +57,4 @@ def init_kv_cache(
         ttnn.fill(tensor, 0.0, output_tensor=tensor)
         return tensor
 
-    return [allocate(), allocate()]
+    return [allocate(k_dtype), allocate(v_dtype)]

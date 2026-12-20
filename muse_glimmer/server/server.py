@@ -281,13 +281,15 @@ class Engine:
             self._draft_valid_len = self._to_tt(
                 torch.zeros(1, 1, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             )
-            self._draft_write_idxs = tuple(
-                self._to_tt(torch.full((1,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
-                for _ in range(self.dflash_config.block_size)
+            self._draft_write_pos = self._to_tt(
+                torch.full((1, self.dflash_config.block_size), -1, dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
             )
-            self._anchor_write_idxs = tuple(
-                self._to_tt(torch.full((1,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
-                for _ in range(self.dflash_config.block_size)
+            self._anchor_write_pos = self._to_tt(
+                torch.full((1, self.dflash_config.block_size), -1, dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
             )
             mask_columns = torch.arange(DFLASH_CACHE_CAPACITY).unsqueeze(0)
             mask_lengths = torch.arange(DFLASH_CACHE_CAPACITY + 1).unsqueeze(1)
@@ -497,13 +499,17 @@ class Engine:
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
-        for position, destination in enumerate(self._draft_write_idxs):
-            self._copy_to_device(
-                destination,
-                torch.tensor([self._fixed_anchor_length + position], dtype=torch.int32),
-                dtype=ttnn.int32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-            )
+        write_pos = torch.arange(
+            self._fixed_anchor_length,
+            self._fixed_anchor_length + block,
+            dtype=torch.int32,
+        ).reshape(1, block)
+        self._copy_to_device(
+            self._draft_write_pos,
+            write_pos,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
 
     def _fixed_draft_forward(self):
         rope_cos, rope_sin = self.model.rope_caches_2d["sliding_attention"]
@@ -522,7 +528,7 @@ class Engine:
         topk_vals, topk_ids, hidden_proj = self.drafter.fixed_propose_forward(
             self._draft_noise,
             self.fixed_anchor_caches,
-            self._draft_write_idxs,
+            self._draft_write_pos,
             cos_q,
             sin_q,
             None,
@@ -661,7 +667,7 @@ class Engine:
         self.drafter.fixed_append_forward(
             self.fixed_anchor_caches,
             combined,
-            self._anchor_write_idxs,
+            self._anchor_write_pos,
             cos_a=cos_a,
             sin_a=sin_a,
         )
@@ -675,13 +681,9 @@ class Engine:
         if self._decode_trace_ids:
             raise RuntimeError("Decode traces are already active")
         if self.use_dflash:
-            for destination in self._draft_write_idxs + self._anchor_write_idxs:
-                self._copy_to_device(
-                    destination,
-                    torch.full((1,), -1, dtype=torch.int32),
-                    dtype=ttnn.int32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                )
+            masked_pos = torch.full((1, self.dflash_config.block_size), -1, dtype=torch.int32)
+            self._copy_to_device(self._draft_write_pos, masked_pos, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            self._copy_to_device(self._anchor_write_pos, masked_pos, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
             empty_verify = torch.zeros(self.dflash_config.block_size, dtype=torch.long)
             self._refresh_verify(empty_verify)
             self._flush_host_copies()
@@ -760,14 +762,20 @@ class Engine:
         return cand_ids.gather(-1, best_idx.unsqueeze(-1)).squeeze(-1).tolist()
 
     def _append_fixed_anchors(self, committed_count: int):
-        for position, destination in enumerate(self._anchor_write_idxs):
-            index = self._fixed_anchor_length + position if position < committed_count else -1
-            self._copy_to_device(
-                destination,
-                torch.tensor([index], dtype=torch.int32),
-                dtype=ttnn.int32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
+        block = self.dflash_config.block_size
+        write_pos = torch.full((1, block), -1, dtype=torch.int32)
+        if committed_count > 0:
+            write_pos[0, :committed_count] = torch.arange(
+                self._fixed_anchor_length,
+                self._fixed_anchor_length + committed_count,
+                dtype=torch.int32,
             )
+        self._copy_to_device(
+            self._anchor_write_pos,
+            write_pos,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
         self._flush_host_copies()
         if "append" in self._decode_trace_ids:
             ttnn.execute_trace(self.mesh_device, self._decode_trace_ids["append"], cq_id=0, blocking=True)
@@ -1463,9 +1471,9 @@ def run_server(args=None):
     parser.add_argument("--max-seq-len", type=int, default=8192)
     parser.add_argument(
         "--kv-cache-dtype",
-        choices=("auto", "hybrid", "bf16", "bfp8"),
+        choices=("auto", "hybrid", "k8v4", "bf16", "bfp8"),
         default="auto",
-        help="Target paged KV precision: auto (BF16 ring <=128K, hybrid BF16 SWA + BFP8 global >128K), hybrid, bf16, or bfp8",
+        help="Target paged KV precision: auto (BF16 <=128K, hybrid <=384K, k8v4 >384K), hybrid, k8v4 (BFP8 K / BFP4 V global), bf16, or bfp8",
     )
     parser.add_argument(
         "--prefill-chunk-size",

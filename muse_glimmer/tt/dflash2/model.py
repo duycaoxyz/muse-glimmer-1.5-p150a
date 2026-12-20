@@ -25,9 +25,11 @@ from muse_glimmer.tt.attention.operations import (
     split_qkv_heads_prefill,
 )
 
+from muse_glimmer.tt.fast import FastRMSNormOp
 from muse_glimmer.tt.matmul_config import decode_1d_program_config
 
 from .config import DFlash2Config
+from .fixed_kv_update import fixed_kv_update
 from .selector import HostCandidateSelector
 from .topk import TOPK_PER_CHUNK, device_chunked_topk, merge_chunked_topk, vocab_chunk_ranges
 from .weights import DFlash2Weights, load_dflash2_weights
@@ -116,6 +118,25 @@ class DFlash2Drafter:
         self.topk_chunks = vocab_chunk_ranges(config.vocab_size)
         self.topk_offsets = [start for start, _ in self.topk_chunks]
         self.topk_total_width = len(self.topk_chunks) * TOPK_PER_CHUNK
+        if stream_decode and config.hidden_size % 32 == 0:
+            self.fast_norm = FastRMSNormOp(
+                mesh_device,
+                config.hidden_size,
+                config.rms_norm_eps,
+                fused=0,
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+            )
+            self.fast_add_norm = FastRMSNormOp(
+                mesh_device,
+                config.hidden_size,
+                config.rms_norm_eps,
+                config.rms_norm_eps,
+                fused=2,
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+            )
+        else:
+            self.fast_norm = None
+            self.fast_add_norm = None
 
     @staticmethod
     def _linear(x, w, kcfg, memory_config=ttnn.DRAM_MEMORY_CONFIG):
@@ -340,12 +361,15 @@ class DFlash2Drafter:
                 fc_w.deallocate(True)
         else:
             anchor_h = self._linear(aux_hiddens_concat, self.weights.fc, self._ck)
-        normed = ttnn.rms_norm(
-            anchor_h,
-            weight=self.weights.hidden_norm,
-            epsilon=cfg.rms_norm_eps,
-            compute_kernel_config=self._norm_ck,
-        )
+        if self.fast_norm is not None and int(anchor_h.shape[2]) == ttnn.TILE_SIZE:
+            normed = self.fast_norm(anchor_h, self.weights.hidden_norm)
+        else:
+            normed = ttnn.rms_norm(
+                anchor_h,
+                weight=self.weights.hidden_norm,
+                epsilon=cfg.rms_norm_eps,
+                compute_kernel_config=self._norm_ck,
+            )
         ttnn.deallocate(anchor_h)
         return normed
 
@@ -821,19 +845,26 @@ class DFlash2Drafter:
             max_cores_per_head_batch=16,
         )
         preroped_cache = fixed_cos is None or fixed_sin is None
+        use_batched_kv = isinstance(write_idxs, ttnn.Tensor)
+        use_fast_norm = self.fast_norm is not None and self.fast_add_norm is not None
         stream = ttnn.clone(noise, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        normed = self.fast_norm(stream, self.weights.layers[0].input_layernorm) if use_fast_norm else None
         for layer, (k_cache, v_cache) in enumerate(caches):
             weights = self.weights.layers[layer]
             residual = stream
-            normed = ttnn.rms_norm(
-                stream, weight=weights.input_layernorm, epsilon=cfg.rms_norm_eps, compute_kernel_config=self._norm_ck
-            )
+            if not use_fast_norm:
+                normed = ttnn.rms_norm(
+                    stream,
+                    weight=weights.input_layernorm,
+                    epsilon=cfg.rms_norm_eps,
+                    compute_kernel_config=self._norm_ck,
+                )
             attn_in, attn_dyn = weights.attention_conv.prepare(normed)
             ttnn.deallocate(normed)
 
             qkv = self._run_qkv_proj(attn_in, weights, decode_rows=block, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(attn_in)
-            q_sharded_mem = self._q_sharded_mem(qkv, qkv_dim)
+            q_sharded_mem = None if use_batched_kv else self._q_sharded_mem(qkv, qkv_dim)
             q, k, v = split_qkv_heads_prefill(qkv, cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(qkv)
             q = ttnn.slice(q, [0, 0, 0, 0], [1, heads, block, head_dim])
@@ -850,7 +881,10 @@ class DFlash2Drafter:
                 k = apply_rope(k, cos_q, sin_q, memory_config=ttnn.L1_MEMORY_CONFIG)
             q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             q = ttnn.slice(q, [0, 0, 0, 0], [1, heads, block, head_dim])
-            self._write_fixed_kv(k_cache, v_cache, k, v, write_idxs, q_sharded_mem, cfg)
+            if use_batched_kv:
+                fixed_kv_update(k_cache, v_cache, k, v, write_idxs, block=block)
+            else:
+                self._write_fixed_kv(k_cache, v_cache, k, v, write_idxs, q_sharded_mem, cfg)
             ttnn.deallocate(k)
             ttnn.deallocate(v)
 
@@ -894,7 +928,7 @@ class DFlash2Drafter:
             sdpa = ttnn.reshape(sdpa, (1, heads, block, head_dim))
             attn_out = concat_heads(sdpa, is_decode_mode=False, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(sdpa)
-            # Pad to 32 rows BEFORE o_proj so o_proj hits the 1D 11x10 program config
+            # Pad to 32 rows BEFORE o_proj so o_proj hits the streaming/1D path
             # and feeds directly into attention_conv.finish without a second pad.
             attn_out_pad = ttnn.pad(attn_out, [(0, 0), (0, 0), (0, 32 - block), (0, 0)], value=0.0)
             ttnn.deallocate(attn_out)
@@ -903,17 +937,24 @@ class DFlash2Drafter:
             attn_conv_out = weights.attention_conv.finish(attn_proj, attn_dyn)
             ttnn.deallocate(attn_proj)
             ttnn.deallocate(attn_dyn)
-            stream = ttnn.add(residual, attn_conv_out, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(residual)
-            ttnn.deallocate(attn_conv_out)
-
-            residual = stream
-            mlp_norm = ttnn.rms_norm(
-                stream,
-                weight=weights.post_attention_layernorm,
-                epsilon=cfg.rms_norm_eps,
-                compute_kernel_config=self._norm_ck,
-            )
+            if use_fast_norm:
+                stream, mlp_norm = self.fast_add_norm(
+                    attn_conv_out, x=residual, w2=weights.post_attention_layernorm
+                )
+                ttnn.deallocate(residual)
+                ttnn.deallocate(attn_conv_out)
+                residual = stream
+            else:
+                stream = ttnn.add(residual, attn_conv_out, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(residual)
+                ttnn.deallocate(attn_conv_out)
+                residual = stream
+                mlp_norm = ttnn.rms_norm(
+                    stream,
+                    weight=weights.post_attention_layernorm,
+                    epsilon=cfg.rms_norm_eps,
+                    compute_kernel_config=self._norm_ck,
+                )
             mlp_in, mlp_dyn = weights.mlp_conv.prepare(mlp_norm)
             ttnn.deallocate(mlp_norm)
             if weights.stream_mlp_gate_up is not None:
@@ -933,14 +974,28 @@ class DFlash2Drafter:
             down_conv = weights.mlp_conv.finish(down, mlp_dyn)
             ttnn.deallocate(down)
             ttnn.deallocate(mlp_dyn)
-            stream = ttnn.add(residual, down_conv, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(residual)
-            ttnn.deallocate(down_conv)
+            if use_fast_norm:
+                next_w = (
+                    self.weights.layers[layer + 1].input_layernorm
+                    if layer + 1 < len(caches)
+                    else self.weights.final_norm
+                )
+                stream, normed = self.fast_add_norm(down_conv, x=residual, w2=next_w)
+                ttnn.deallocate(residual)
+                ttnn.deallocate(down_conv)
+            else:
+                stream = ttnn.add(residual, down_conv, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(residual)
+                ttnn.deallocate(down_conv)
 
-        hidden = ttnn.rms_norm(
-            stream, weight=self.weights.final_norm, epsilon=cfg.rms_norm_eps, compute_kernel_config=self._norm_ck
-        )
-        ttnn.deallocate(stream)
+        if use_fast_norm:
+            hidden = normed
+            ttnn.deallocate(stream)
+        else:
+            hidden = ttnn.rms_norm(
+                stream, weight=self.weights.final_norm, epsilon=cfg.rms_norm_eps, compute_kernel_config=self._norm_ck
+            )
+            ttnn.deallocate(stream)
         if self.target_fast_head is not None:
             logits = self.target_fast_head.logits(hidden, rows=block, out_dtype=ttnn.bfloat16, pad_zero=True)
         else:
@@ -985,6 +1040,7 @@ class DFlash2Drafter:
         block = cfg.block_size
         anchor_h = self._project_anchor_hidden(aux_concat, decode_rows=block)
         q_sharded_mem = None
+        use_batched_kv = isinstance(write_idxs, ttnn.Tensor)
         for layer, (k_cache, v_cache) in enumerate(caches):
             weights = self.weights.layers[layer]
             kv = self._run_kv_proj(anchor_h, weights, decode_rows=block)
@@ -999,9 +1055,12 @@ class DFlash2Drafter:
             if cos_a is not None and sin_a is not None:
                 k = apply_rope(k, cos_a, sin_a)
             ttnn.deallocate(kv)
-            if q_sharded_mem is None:
-                q_sharded_mem = next(iter(self._q_sharded_mem_cache.values()))
-            self._write_fixed_kv(k_cache, v_cache, k, v, write_idxs, q_sharded_mem, cfg)
+            if use_batched_kv:
+                fixed_kv_update(k_cache, v_cache, k, v, write_idxs, block=block)
+            else:
+                if q_sharded_mem is None:
+                    q_sharded_mem = next(iter(self._q_sharded_mem_cache.values()))
+                self._write_fixed_kv(k_cache, v_cache, k, v, write_idxs, q_sharded_mem, cfg)
             ttnn.deallocate(k)
             ttnn.deallocate(v)
         ttnn.deallocate(anchor_h)

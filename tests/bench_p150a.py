@@ -28,9 +28,10 @@ def main():
     )
     parser.add_argument("--max-seq-len", type=int, default=65536)
     parser.add_argument("--dflash-mlp-dtype", choices=("bfp4", "bfp8"), default="bfp8")
-    parser.add_argument("--kv-cache-dtype", choices=("auto", "hybrid", "bf16", "bfp8"), default="auto")
+    parser.add_argument("--kv-cache-dtype", choices=("auto", "hybrid", "k8v4", "bf16", "bfp8"), default="auto")
     parser.add_argument("--prefill-chunk-size", type=int, default=2048)
     parser.add_argument("--prefix-cache-snapshots", type=int, default=0)
+    parser.add_argument("--mlp-bfp8-layers", default="", help="Comma-separated target layer indices to keep in BFP8 MLP")
     parser.add_argument("--lm-head-dtype", choices=("bfp8", "bfp4"), default="bfp8")
     parser.add_argument("--lm-head-cpu-rescore", action="store_true")
     parser.add_argument("--no-stream-decode", action="store_true")
@@ -52,12 +53,14 @@ def main():
         mesh_shape=ttnn.MeshShape(1, 1),
         trace_region_size=256_000_000 if trace_mode != "none" else 0,
     )
+    mlp_bfp8_layers = tuple(int(x.strip()) for x in args.mlp_bfp8_layers.split(",") if x.strip()) or None
     results = {
         "max_seq_len": args.max_seq_len,
         "use_dflash": not args.no_dflash,
         "dflash_mlp_dtype": args.dflash_mlp_dtype,
         "kv_cache_dtype": args.kv_cache_dtype,
         "prefill_chunk_size": args.prefill_chunk_size,
+        "mlp_bfp8_layers": list(mlp_bfp8_layers) if mlp_bfp8_layers else [],
         "lm_head_dtype": args.lm_head_dtype,
         "lm_head_cpu_rescore": args.lm_head_cpu_rescore,
         "stream_decode": not args.no_stream_decode,
@@ -81,6 +84,7 @@ def main():
             stream_decode=not args.no_stream_decode,
             prefill_chunk_size=args.prefill_chunk_size,
             prefix_cache_snapshots=args.prefix_cache_snapshots,
+            mlp_bfp8_layers=mlp_bfp8_layers,
             spec_min_accept=args.spec_min_accept,
         )
         load_s = time.perf_counter() - t_load0

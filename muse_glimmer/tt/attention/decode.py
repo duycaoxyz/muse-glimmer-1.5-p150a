@@ -93,10 +93,12 @@ def packed_decode_forward(
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     if write_k.dtype != k_cache.dtype:
-        old_write_k, old_write_v = write_k, write_v
+        old_write_k = write_k
         write_k = ttnn.typecast(write_k, k_cache.dtype)
-        write_v = ttnn.typecast(write_v, v_cache.dtype)
         ttnn.deallocate(old_write_k)
+    if write_v.dtype != v_cache.dtype:
+        old_write_v = write_v
+        write_v = ttnn.typecast(write_v, v_cache.dtype)
         ttnn.deallocate(old_write_v)
     packed_kv_update(
         k_cache,
