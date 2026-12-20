@@ -683,3 +683,219 @@ def test_packed_kv_update_k8v4_and_sdpa(mesh_device):
 
     for t in (k_cache, v_cache, pt_tt, dec_pt_tt, k0_tt, v0_tt, q1_tt, k1_tt, v1_tt, cs_tt, pre_out_tt, kd_tt, vd_tt, pos_tt, qd_tt, cur_tt, dec_out_tt):
         ttnn.deallocate(t)
+
+
+@pytest.mark.parametrize("has_rope", [True, False], ids=["rope", "nope"])
+@pytest.mark.parametrize("real_p", [1, 16], ids=["p1", "p16"])
+def test_fast_attn_prep_and_concat_gate(mesh_device, has_rope, real_p):
+    """Verify fused FastAttnPrepOp (QKV split + QK RMSNorm + RoPE + Q permute) and FastConcatGateOp + trace."""
+    from muse_glimmer.tt.fast import FastAttnPrepOp, FastConcatGateOp
+
+    torch.manual_seed(71 + real_p + (10 if has_rope else 0))
+    hq, hkv, hd = 32, 2, 128
+    eps = 1e-5
+    q_dim = hq * hd
+    kv_dim = hkv * hd
+    qkv_dim = q_dim + 2 * kv_dim
+    gate_dim = hq * hd
+
+    qg = torch.randn(1, 1, 32, qkv_dim + gate_dim, dtype=torch.bfloat16) * 0.8
+    angles = torch.randn(32, hd // 2, dtype=torch.float32)
+    angles_full = torch.cat([angles, angles], dim=-1)
+    cos = torch.cos(angles_full).to(torch.bfloat16).reshape(1, 1, 32, hd)
+    sin = torch.sin(angles_full).to(torch.bfloat16).reshape(1, 1, 32, hd)
+
+    qg_tt = ttnn.from_torch(qg, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    cos_tt = ttnn.from_torch(cos, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    sin_tt = ttnn.from_torch(sin, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    prep = FastAttnPrepOp(mesh_device, num_q_heads=hq, num_kv_heads=hkv, head_dim=hd, eps=eps, has_rope=has_rope)
+    q_tt, k_tt, v_tt = prep(qg_tt, cos_tt if has_rope else None, sin_tt if has_rope else None, real_p=real_p)
+
+    # PyTorch reference
+    def rms_unweighted(x):
+        xf = x.float()
+        return xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+
+    def apply_rope_ref(x, c, s):
+        x1, x2 = x[..., : hd // 2], x[..., hd // 2 :]
+        rot = torch.cat([-x2, x1], dim=-1)
+        return x * c.float() + rot * s.float()
+
+    q_ref = rms_unweighted(qg[:, :, :, :q_dim].reshape(1, 32, hq, hd).permute(0, 2, 1, 3))
+    k_ref = rms_unweighted(qg[:, :, :, q_dim : q_dim + kv_dim].reshape(1, 32, hkv, hd).permute(0, 2, 1, 3))
+    v_ref = qg[:, :, :, q_dim + kv_dim : qkv_dim].reshape(1, 32, hkv, hd).permute(0, 2, 1, 3).float()
+    if has_rope:
+        q_ref = apply_rope_ref(q_ref, cos, sin)
+        k_ref = apply_rope_ref(k_ref, cos, sin)
+    q_perm_ref = q_ref.permute(0, 2, 1, 3)[:, :real_p]  # [1, real_p, hq, hd]
+
+    q_got = ttnn.to_torch(q_tt)[:, :real_p].float()
+    k_got = ttnn.to_torch(k_tt).float()
+    v_got = ttnn.to_torch(v_tt).float()
+    ok_q, pcc_q = comp_pcc(q_perm_ref, q_got, 0.9999)
+    ok_k, pcc_k = comp_pcc(k_ref, k_got, 0.9999)
+    ok_v, pcc_v = comp_pcc(v_ref, v_got, 0.9999)
+    assert ok_q, f"FastAttnPrepOp Q PCC={pcc_q:.6f}"
+    assert ok_k, f"FastAttnPrepOp K PCC={pcc_k:.6f}"
+    assert ok_v, f"FastAttnPrepOp V PCC={pcc_v:.6f}"
+
+    # Verify FastConcatGateOp against sigmoid(gate) * sdpa_out
+    sdpa_in = torch.randn(1, 32, hq, hd, dtype=torch.bfloat16) * 0.6
+    sdpa_tt = ttnn.from_torch(sdpa_in, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    cg = FastConcatGateOp(mesh_device, num_q_heads=hq, head_dim=hd, qkv_dim=qkv_dim)
+    gated_tt = cg(sdpa_tt, qg_tt, real_p=real_p)
+    gated_got = ttnn.to_torch(gated_tt)[0, 0].float()
+
+    gate_ref = qg[0, 0, :real_p, qkv_dim:].float()
+    sdpa_concat_ref = sdpa_in[0, :real_p].reshape(real_p, gate_dim).float()
+    gated_ref = sdpa_concat_ref * torch.sigmoid(gate_ref)
+    ok_g, pcc_g = comp_pcc(gated_ref, gated_got[:real_p], 0.999)
+    assert ok_g, f"FastConcatGateOp PCC={pcc_g:.6f}"
+    assert torch.all(gated_got[real_p:] == 0.0), "FastConcatGateOp must zero padding rows >= real_p"
+
+    # Metal trace capture & replay for both ops
+    ttnn.synchronize_device(mesh_device)
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    q_tr, k_tr, v_tr = prep(qg_tt, cos_tt if has_rope else None, sin_tt if has_rope else None, real_p=real_p)
+    g_tr = cg(sdpa_tt, qg_tt, real_p=real_p)
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+    ttnn.release_trace(mesh_device, tid)
+    assert torch.equal(ttnn.to_torch(q_tr)[:, :real_p], ttnn.to_torch(q_tt)[:, :real_p]), "Traced FastAttnPrepOp Q mismatch"
+    assert torch.equal(ttnn.to_torch(g_tr), ttnn.to_torch(gated_tt)), "Traced FastConcatGateOp mismatch"
+
+    for t in (qg_tt, cos_tt, sin_tt, q_tt, k_tt, v_tt, sdpa_tt, gated_tt, q_tr, k_tr, v_tr, g_tr):
+        ttnn.deallocate(t)
+
+
+def test_fast_dynamic_conv_hifi4_outliers(mesh_device):
+    """Verify 26-core FastDynamicConvOp (H=6656, group_size=16, block_rows=16) with 5e3 outliers + trace."""
+    from muse_glimmer.tt.dflash2.fast_conv import FastDynamicConvOp
+
+    torch.manual_seed(73)
+    h = 6656
+    group_size = 16
+    block_rows = 16
+    groups = h // group_size
+    v = torch.randn(1, 1, 32, h, dtype=torch.bfloat16) * 2.0
+    v[..., [0, 15, 16, 255, 256, 4095, 6655]] = 4600.0
+    v[..., [1, 31, 512, 3333]] = -3900.0
+    dyn = torch.randn(1, 1, 32, 4 * groups, dtype=torch.bfloat16) * 0.2
+    base = torch.randn(2, 2, h, dtype=torch.bfloat16) * 0.5
+
+    v_tt = ttnn.from_torch(v, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    dyn_tt = ttnn.from_torch(dyn, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+    op = FastDynamicConvOp(mesh_device, hidden_size=h, group_size=group_size, block_rows=block_rows)
+
+    shifted_ref = torch.zeros_like(v, dtype=torch.float32)
+    for r in range(1, 32):
+        if r % block_rows != 0:
+            shifted_ref[:, :, r, :] = v[:, :, r - 1, :].float()
+
+    for stage in (0, 1):
+        b0_tt = ttnn.from_torch(base[stage, 0].reshape(1, 1, 1, h).contiguous(), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        b1_tt = ttnn.from_torch(base[stage, 1].reshape(1, 1, 1, h).contiguous(), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out_tt = op(v_tt, dyn_tt, b0_tt, b1_tt, stage=stage)
+        got = ttnn.to_torch(out_tt).float()
+
+        d0 = dyn[:, :, :, stage * 2 * groups : (stage * 2 + 1) * groups].float().repeat_interleave(group_size, dim=-1)
+        d1 = dyn[:, :, :, (stage * 2 + 1) * groups : (stage * 2 + 2) * groups].float().repeat_interleave(group_size, dim=-1)
+        c0 = d0 + base[stage, 0].float().reshape(1, 1, 1, h)
+        c1 = d1 + base[stage, 1].float().reshape(1, 1, 1, h)
+        ref = c0 * v.float() + c1 * shifted_ref
+        ok, pcc = comp_pcc(ref, got, 0.9999)
+        assert ok, f"FastDynamicConvOp stage={stage} PCC={pcc:.6f}"
+
+        if stage == 0:
+            out_tr = ttnn.allocate_tensor_on_device(v_tt.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG)
+            op(v_tt, dyn_tt, b0_tt, b1_tt, stage=0, out=out_tr)
+            ttnn.synchronize_device(mesh_device)
+            tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+            op(v_tt, dyn_tt, b0_tt, b1_tt, stage=0, out=out_tr)
+            ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+            ttnn.release_trace(mesh_device, tid)
+            assert torch.equal(ttnn.to_torch(out_tr), ttnn.to_torch(out_tt)), "Traced FastDynamicConvOp mismatch"
+            ttnn.deallocate(out_tr)
+        for t in (b0_tt, b1_tt, out_tt):
+            ttnn.deallocate(t)
+
+    for t in (v_tt, dyn_tt):
+        ttnn.deallocate(t)
+
+
+def test_lora_gguf_rank1_merge(tmp_path):
+    """Verify pure-Python GGUF v3 rank-1 LoRA loading, in-place merge, sparse row apply, and cache tagging."""
+    import json
+    import struct
+    from muse_glimmer.utils.lazy_state_dict import LazyStateDict
+
+    torch.manual_seed(79)
+    # Build minimal synthetic safetensors checkpoint
+    w_o = torch.randn(64, 32, dtype=torch.bfloat16)
+    w_q = torch.randn(32, 64, dtype=torch.bfloat16)
+    w_e = torch.randn(128, 64, dtype=torch.bfloat16)
+    tensors = {
+        "model.language_model.layers.0.self_attn.o_proj.weight": w_o,
+        "model.language_model.layers.0.self_attn.q_proj.weight": w_q,
+        "model.language_model.embed_tokens.weight": w_e,
+    }
+    header = {}
+    body = bytearray()
+    for name, t in tensors.items():
+        raw = t.contiguous().view(torch.uint16).numpy().tobytes()
+        start = len(body)
+        body.extend(raw)
+        header[name] = {"dtype": "BF16", "shape": list(t.shape), "data_offsets": [start, len(body)]}
+    hbytes = json.dumps(header).encode("utf-8")
+    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(hbytes)) + hbytes + bytes(body))
+
+    # Build synthetic GGUF v3 rank-1 LoRA targeting o_proj + embed_tokens (leaving q_proj untouched)
+    la_o = torch.randn(1, 32, dtype=torch.float32) * 0.2
+    lb_o = torch.randn(64, 1, dtype=torch.float32) * 0.2
+    la_e = torch.randn(128, 1, dtype=torch.float32) * 0.2
+    lb_e = torch.randn(64, 1, dtype=torch.float32) * 0.2
+    gguf_tensors = [
+        ("blk.0.attn_output.weight.lora_a", (32, 1), la_o),
+        ("blk.0.attn_output.weight.lora_b", (1, 64), lb_o),
+        ("token_embd.weight.lora_a", (1, 128), la_e),
+        ("token_embd.weight.lora_b", (1, 64), lb_e),
+    ]
+    def gstr(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    hdr = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, len(gguf_tensors), 1))
+    hdr.extend(gstr("adapter.lora_alpha") + struct.pack("<If", 6, 1.0))
+    data = bytearray()
+    for name, dims, tensor in gguf_tensors:
+        raw = tensor.contiguous().numpy().tobytes()
+        while len(data) % 32 != 0:
+            data.append(0)
+        toff = len(data)
+        data.extend(raw)
+        hdr.extend(gstr(name) + struct.pack("<I", len(dims)) + struct.pack(f"<{len(dims)}Q", *dims) + struct.pack("<IQ", 0, toff))
+    while len(hdr) % 32 != 0:
+        hdr.append(0)
+    lora_path = tmp_path / "test_ablit.gguf"
+    lora_path.write_bytes(bytes(hdr) + bytes(data))
+
+    scale = 1.1
+    sd = LazyStateDict(tmp_path, lora_gguf=lora_path, lora_scale=scale)
+    try:
+        sub_attn = sd.substate("model.language_model.layers.0.self_attn")
+        assert sub_attn.cache_tag_for("o_proj.weight") is not None
+        assert sub_attn.cache_tag_for("q_proj.weight") is None
+
+        got_o = sub_attn["o_proj.weight"].float()
+        exp_o = (w_o.float() + scale * (lb_o @ la_o)).to(torch.bfloat16).float()
+        assert torch.allclose(got_o, exp_o, atol=1e-2, rtol=1e-2)
+        assert torch.equal(sub_attn["q_proj.weight"], w_q)
+
+        idx = torch.tensor([3, 17, 127], dtype=torch.long)
+        got_e = sd.get_tensor_rows("model.language_model.embed_tokens.weight", idx).float()
+        exp_e = (w_e[idx].float() + scale * (la_e[idx] @ lb_e.T)).to(torch.bfloat16).float()
+        assert torch.allclose(got_e, exp_e, atol=1e-2, rtol=1e-2)
+    finally:
+        sd.close()

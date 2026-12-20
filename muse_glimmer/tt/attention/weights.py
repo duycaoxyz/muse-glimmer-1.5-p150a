@@ -64,9 +64,16 @@ def load_attention_weights(
         except ValueError:
             use_stream = False
 
+    def _suffix(*keys: str) -> str:
+        fn = getattr(state_dict, "cache_tag_for", None)
+        tag = fn(*keys) if callable(fn) else None
+        return f".{tag}" if tag else ""
+
     if use_stream:
-        qg_cache = get_cache_file_name(tensor_cache_path, f"wqkv_gate.{qkv_gate_preset.tag}")
-        o_cache = get_cache_file_name(tensor_cache_path, f"o_proj.{out_preset.tag}")
+        qg_sfx = _suffix("q_proj.weight", "k_proj.weight", "v_proj.weight", "gate_proj.weight")
+        o_sfx = _suffix("o_proj.weight")
+        qg_cache = get_cache_file_name(tensor_cache_path, f"wqkv_gate.{qkv_gate_preset.tag}{qg_sfx}")
+        o_cache = get_cache_file_name(tensor_cache_path, f"o_proj.{out_preset.tag}{o_sfx}")
         qg_host = cached_tensor_placeholder(qg_cache, weight_dtype, ttnn.TILE_LAYOUT)
         if qg_host is None:
             raw_qg = torch.cat(
@@ -118,9 +125,11 @@ def load_attention_weights(
             unstream_o_proj=StreamUnstreamer(device, o_w, out_preset),
         )
 
-    qkv_cache = get_cache_file_name(tensor_cache_path, "wqkv")
-    gate_cache = get_cache_file_name(tensor_cache_path, "gate_proj")
-    output_cache = get_cache_file_name(tensor_cache_path, "o_proj")
+    qkv_cache = get_cache_file_name(
+        tensor_cache_path, f"wqkv{_suffix('q_proj.weight', 'k_proj.weight', 'v_proj.weight')}"
+    )
+    gate_cache = get_cache_file_name(tensor_cache_path, f"gate_proj{_suffix('gate_proj.weight')}")
+    output_cache = get_cache_file_name(tensor_cache_path, f"o_proj{_suffix('o_proj.weight')}")
     qkv = cached_tensor_placeholder(qkv_cache, weight_dtype, ttnn.TILE_LAYOUT)
     gate = cached_tensor_placeholder(gate_cache, weight_dtype, ttnn.TILE_LAYOUT)
     output = cached_tensor_placeholder(output_cache, weight_dtype, ttnn.TILE_LAYOUT)

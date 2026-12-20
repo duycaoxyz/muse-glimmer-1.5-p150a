@@ -13,6 +13,7 @@ selection.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 
 import torch
 import ttnn
@@ -893,35 +894,51 @@ class DFlash2Drafter:
             q_packed = ttnn.to_layout(q_packed, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(q)
 
-            num_parts = 4 if kv_heads >= 8 else (2 if kv_heads >= 2 else 1)
-            parts = []
-            heads_per_part = heads // num_parts
-            kv_per_part = kv_heads // num_parts
-            rows_per_part = heads_per_part * block
-            for part in range(num_parts):
-                row_start = part * rows_per_part
-                kv_start = part * kv_per_part
-                q_part = ttnn.slice(q_packed, [0, 0, row_start, 0], [1, 1, row_start + rows_per_part, head_dim])
-                k_part = ttnn.slice(roped_k, [0, kv_start, 0, 0], [1, kv_start + kv_per_part, capacity, head_dim])
-                v_part = ttnn.slice(v_cache, [0, kv_start, 0, 0], [1, kv_start + kv_per_part, capacity, head_dim])
-                mask_part = ttnn.slice(attn_mask, [0, 0, row_start, 0], [1, 1, row_start + rows_per_part, capacity])
-                parts.append(
-                    ttnn.transformer.scaled_dot_product_attention_decode(
-                        q_part,
-                        k_part,
-                        v_part,
-                        is_causal=False,
-                        attn_mask=mask_part,
-                        scale=head_dim**-0.5,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                        program_config=sdpa_pc,
-                    )
+            default_parts = 4 if kv_heads >= 8 else (2 if kv_heads >= 2 else 1)
+            env_parts = os.getenv("MUSE_DFLASH_SDPA_PARTS")
+            num_parts = int(env_parts) if env_parts else default_parts
+            if num_parts < 1 or kv_heads % num_parts != 0 or heads % num_parts != 0:
+                num_parts = default_parts
+            if num_parts == 1:
+                sdpa = ttnn.transformer.scaled_dot_product_attention_decode(
+                    q_packed,
+                    roped_k,
+                    v_cache,
+                    is_causal=False,
+                    attn_mask=attn_mask,
+                    scale=head_dim**-0.5,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    program_config=sdpa_pc,
                 )
-                for tensor in (q_part, k_part, v_part, mask_part):
+            else:
+                parts = []
+                heads_per_part = heads // num_parts
+                kv_per_part = kv_heads // num_parts
+                rows_per_part = heads_per_part * block
+                for part in range(num_parts):
+                    row_start = part * rows_per_part
+                    kv_start = part * kv_per_part
+                    q_part = ttnn.slice(q_packed, [0, 0, row_start, 0], [1, 1, row_start + rows_per_part, head_dim])
+                    k_part = ttnn.slice(roped_k, [0, kv_start, 0, 0], [1, kv_start + kv_per_part, capacity, head_dim])
+                    v_part = ttnn.slice(v_cache, [0, kv_start, 0, 0], [1, kv_start + kv_per_part, capacity, head_dim])
+                    mask_part = ttnn.slice(attn_mask, [0, 0, row_start, 0], [1, 1, row_start + rows_per_part, capacity])
+                    parts.append(
+                        ttnn.transformer.scaled_dot_product_attention_decode(
+                            q_part,
+                            k_part,
+                            v_part,
+                            is_causal=False,
+                            attn_mask=mask_part,
+                            scale=head_dim**-0.5,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            program_config=sdpa_pc,
+                        )
+                    )
+                    for tensor in (q_part, k_part, v_part, mask_part):
+                        ttnn.deallocate(tensor)
+                sdpa = ttnn.concat(parts, dim=2)
+                for tensor in parts:
                     ttnn.deallocate(tensor)
-            sdpa = ttnn.concat(parts, dim=2)
-            for tensor in parts:
-                ttnn.deallocate(tensor)
             ttnn.deallocate(q_packed)
             if not preroped_cache:
                 ttnn.deallocate(roped_k)

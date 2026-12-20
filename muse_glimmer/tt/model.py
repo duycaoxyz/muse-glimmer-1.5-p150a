@@ -137,12 +137,18 @@ class MuseGlimmerModel:
         if not hasattr(state_dict, "get_tensor_rows"):
             self._embed_weight_cpu = state_dict[self._embed_key]
 
+        lm_sfx = ""
+        if hasattr(state_dict, "cache_tag_for"):
+            lm_tag = state_dict.cache_tag_for("lm_head.weight")
+            if lm_tag:
+                lm_sfx = f".{lm_tag}"
+
         self.lm_head_preset = None
         self.fast_head = None
         self.unstream_lm_head = None
         if self.stream_decode:
             self.lm_head_preset = choose_head_preset(hf_config.hidden_size, hf_config.vocab_size, lm_head_dtype)
-            lm_head_cache = get_cache_file_name(tensor_cache_path, f"lm_head.weight.{self.lm_head_preset.tag}")
+            lm_head_cache = get_cache_file_name(tensor_cache_path, f"lm_head.weight.{self.lm_head_preset.tag}{lm_sfx}")
             lm_head = cached_tensor_placeholder(lm_head_cache, lm_head_dtype, ttnn.TILE_LAYOUT)
             if lm_head is None:
                 lm_head = head_weight_from_state_dict(

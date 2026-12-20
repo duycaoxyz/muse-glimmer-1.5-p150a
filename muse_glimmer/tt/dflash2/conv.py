@@ -10,6 +10,8 @@ import ttnn
 
 from muse_glimmer.tt.matmul_config import decode_1d_program_config
 
+from .fast_conv import FastDynamicConvOp
+
 
 _EXPAND_CACHE: dict[tuple[int, int, int], ttnn.Tensor] = {}
 _SHIFT_CACHE: dict[tuple[int, int, int], ttnn.Tensor] = {}
@@ -101,7 +103,7 @@ class TtDynamicCausalConv:
         self.block_rows = block_rows
         self.proj_w = proj_w
         self.base = base_kernel
-        self.expand = _expand_matrix(device, hidden_size, group_size)
+        self._expand = None
         self.proj_cfg = proj_cfg or ttnn.init_device_compute_kernel_config(
             device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -113,18 +115,27 @@ class TtDynamicCausalConv:
         self.proj_pc = decode_1d_program_config(
             device, int(proj_w.shape[-2]), int(proj_w.shape[-1]), in0_block_w=4
         )
+        self.fast_conv = (
+            FastDynamicConvOp(device, hidden_size=hidden_size, group_size=group_size, block_rows=block_rows)
+            if (hidden_size % 512 == 0 and group_size == 16 and block_rows == 16)
+            else None
+        )
 
     def _convolve(self, v: ttnn.Tensor, dyn: ttnn.Tensor, stage: int) -> ttnn.Tensor:
         rows = int(v.shape[2])
-        shift = _shift_matrix(self.device, self.block_rows, rows)
         if v.memory_config().is_sharded():
             v = ttnn.sharded_to_interleaved(v, ttnn.L1_MEMORY_CONFIG)
+        if self.fast_conv is not None and rows == ttnn.TILE_SIZE:
+            return self.fast_conv(v, dyn, self.base[stage][0], self.base[stage][1], stage=stage)
+        if self._expand is None:
+            self._expand = _expand_matrix(self.device, self.hidden, self.group_size)
+        shift = _shift_matrix(self.device, self.block_rows, rows)
         mem = ttnn.L1_MEMORY_CONFIG
         coefs = []
         for o in range(2):
             c0 = stage * self.per_stage + o * self.groups
             d = ttnn.slice(dyn, [0, 0, 0, c0], [1, 1, rows, c0 + self.groups])
-            c = ttnn.linear(d, self.expand, compute_kernel_config=self.exact_cfg, memory_config=mem)
+            c = ttnn.linear(d, self._expand, compute_kernel_config=self.exact_cfg, memory_config=mem)
             ttnn.deallocate(d)
             c2 = ttnn.add(c, self.base[stage][o], memory_config=mem)
             ttnn.deallocate(c)

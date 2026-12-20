@@ -133,6 +133,8 @@ class Engine:
         prefix_cache_snapshots: int = 2,
         spec_min_accept: float = 0.0,
         spec_backoff_window: int = 8,
+        lora_gguf: str | Path | None = None,
+        lora_scale: float = 1.0,
     ):
         if mesh_device.get_num_devices() != 1:
             raise ValueError("Muse Glimmer supports exactly one device")
@@ -175,6 +177,8 @@ class Engine:
             mlp_down_bfp8_layers=mlp_down_bfp8_layers,
             stream_decode=self.stream_decode,
             swa_ring_buffer=self.swa_ring_buffer,
+            lora_gguf=lora_gguf,
+            lora_scale=lora_scale,
         )
         decode_page_ids = torch.arange(max_seq_len // KV_PAGE_SIZE, dtype=torch.int32).reshape(1, -1)
         self.decode_page_table = self._to_tt(
@@ -1526,6 +1530,17 @@ def run_server(args=None):
         help="Enable TTNN Metal decode trace capture (alias for --trace-mode all)",
     )
     parser.add_argument("--trace-region-size", type=int, default=DEFAULT_TRACE_REGION_SIZE)
+    parser.add_argument(
+        "--lora-gguf",
+        default=os.getenv("MUSE_LORA_GGUF") or None,
+        help="Optional GGUF LoRA adapter path (e.g. AtomicChat's rank-1 abliteration LoRA)",
+    )
+    parser.add_argument(
+        "--lora-scale",
+        type=float,
+        default=1.0,
+        help="Multiplier for --lora-gguf adapter weights (default: 1.0)",
+    )
     parser.add_argument("--prompt")
     parser.add_argument("--max-new-tokens", type=int, default=64)
     parser.add_argument("--host", default="0.0.0.0")
@@ -1556,6 +1571,8 @@ def run_server(args=None):
         prefill_chunk_size=opts.prefill_chunk_size,
         prefix_cache_snapshots=opts.prefix_cache_snapshots,
         spec_min_accept=opts.spec_min_accept,
+        lora_gguf=opts.lora_gguf,
+        lora_scale=opts.lora_scale,
     )
     if opts.prompt is not None:
         try:

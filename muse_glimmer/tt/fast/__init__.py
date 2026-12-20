@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Standalone Blackhole p150a DRAM-streaming decode kernels for Muse-Glimmer-1.5-30B."""
 
+from .attn_prep import FastAttnPrepOp
 from .common import CachedProgram, TILE_BYTES, plan_noc0_workers, row_ranges, stream_workers
+from .concat_gate import FastConcatGateOp
 from .decode_matmul import (
     PRESETS,
     Preset,
@@ -27,6 +29,8 @@ from .unstream import StreamUnstreamer
 
 __all__ = [
     "CachedProgram",
+    "FastAttnPrepOp",
+    "FastConcatGateOp",
     "FastHead",
     "FastRMSNormOp",
     "HEAD_PRESET_BFP4",

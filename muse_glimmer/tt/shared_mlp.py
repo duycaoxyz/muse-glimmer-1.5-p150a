@@ -70,8 +70,15 @@ class SharedMLP:
             except ValueError:
                 self.stream_decode = False
 
+        def _suffix(*keys: str) -> str:
+            fn = getattr(state_dict, "cache_tag_for", None)
+            tag = fn(*keys) if callable(fn) else None
+            return f".{tag}" if tag else ""
+
         if self.stream_decode:
-            gu_cache = get_cache_file_name(tensor_cache_path, f"gate_up_proj.{gu_preset.tag}")
+            gu_sfx = _suffix("gate_proj.weight", "up_proj.weight")
+            dn_sfx = _suffix("down_proj.weight")
+            gu_cache = get_cache_file_name(tensor_cache_path, f"gate_up_proj.{gu_preset.tag}{gu_sfx}")
             gu_host = cached_tensor_placeholder(gu_cache, dtype, ttnn.TILE_LAYOUT)
             if gu_host is None:
                 w_gate_t = state_dict["gate_proj.weight"].transpose(-2, -1)
@@ -88,7 +95,7 @@ class SharedMLP:
             )
             del gu_host
 
-            dn_cache = get_cache_file_name(down_cache_path, f"down_proj.{dn_preset.tag}")
+            dn_cache = get_cache_file_name(down_cache_path, f"down_proj.{dn_preset.tag}{dn_sfx}")
             dn_host = cached_tensor_placeholder(dn_cache, down_dtype, ttnn.TILE_LAYOUT)
             if dn_host is None:
                 w_down_t = state_dict["down_proj.weight"].transpose(-2, -1)
@@ -126,7 +133,7 @@ class SharedMLP:
             return
 
         def load(name, weight_dtype, cache_root):
-            cache_name = get_cache_file_name(cache_root, f"{name}.weight")
+            cache_name = get_cache_file_name(cache_root, f"{name}.weight{_suffix(f'{name}.weight')}")
             tensor = cached_tensor_placeholder(cache_name, weight_dtype, ttnn.TILE_LAYOUT)
             if tensor is None:
                 tensor = state_dict[f"{name}.weight"].transpose(-2, -1).unsqueeze(0).unsqueeze(0)

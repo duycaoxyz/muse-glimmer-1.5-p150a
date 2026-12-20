@@ -60,6 +60,8 @@ def create_tt_model(
     mlp_down_bfp8_layers=None,
     stream_decode: bool = True,
     swa_ring_buffer: bool = True,
+    lora_gguf=None,
+    lora_scale: float = 1.0,
 ):
     if mesh_device.get_num_devices() != 1:
         raise ValueError(f"Muse Glimmer supports one device only, got {mesh_device.get_num_devices()}")
@@ -70,7 +72,7 @@ def create_tt_model(
 
     model_path = model_path or os.getenv("HF_MODEL") or os.getenv("MUSE_GLIMMER_MODEL_PATH") or DEFAULT_MODEL_PATH
     model_args = MuseGlimmerModelArgs.from_hf_path(model_path)
-    state_dict = MuseGlimmerModelArgs.load_state_dict(model_path)
+    state_dict = MuseGlimmerModelArgs.load_state_dict(model_path, lora_gguf=lora_gguf, lora_scale=lora_scale)
 
     model = MuseGlimmerModel(
         device=mesh_device,

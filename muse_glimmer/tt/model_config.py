@@ -107,10 +107,10 @@ class MuseGlimmerModelArgs:
         return cls.from_dict(raw)
 
     @staticmethod
-    def load_state_dict(weights_path: str | Path):
+    def load_state_dict(weights_path: str | Path, *, lora_gguf: str | Path | None = None, lora_scale: float = 1.0):
         from muse_glimmer.utils.lazy_state_dict import LazyStateDict
 
-        return LazyStateDict(Path(weights_path))
+        return LazyStateDict(Path(weights_path), lora_gguf=lora_gguf, lora_scale=lora_scale)
 
     def weight_cache_path(self, model_path: str | Path, dtype) -> Path:
         root = Path(os.environ.get("TT_CACHE_PATH", model_path))

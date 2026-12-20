@@ -36,6 +36,8 @@ def main():
     parser.add_argument("--lm-head-cpu-rescore", action="store_true")
     parser.add_argument("--no-stream-decode", action="store_true")
     parser.add_argument("--spec-min-accept", type=float, default=0.0)
+    parser.add_argument("--lora-gguf", default=None)
+    parser.add_argument("--lora-scale", type=float, default=1.0)
     parser.add_argument("--no-dflash", action="store_true")
     parser.add_argument("--trace-mode", choices=("all", "verify", "none"), default="all")
     parser.add_argument("--no-trace", action="store_true")
@@ -65,6 +67,8 @@ def main():
         "lm_head_cpu_rescore": args.lm_head_cpu_rescore,
         "stream_decode": not args.no_stream_decode,
         "spec_min_accept": args.spec_min_accept,
+        "lora_gguf": str(args.lora_gguf) if args.lora_gguf else None,
+        "lora_scale": args.lora_scale if args.lora_gguf else None,
         "trace_mode": trace_mode,
         "use_trace": trace_mode != "none",
         "runs": [],
@@ -86,6 +90,8 @@ def main():
             prefix_cache_snapshots=args.prefix_cache_snapshots,
             mlp_bfp8_layers=mlp_bfp8_layers,
             spec_min_accept=args.spec_min_accept,
+            lora_gguf=args.lora_gguf,
+            lora_scale=args.lora_scale,
         )
         load_s = time.perf_counter() - t_load0
         results["load_seconds"] = round(load_s, 2)

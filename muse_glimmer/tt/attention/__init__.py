@@ -8,6 +8,8 @@ import math
 import torch
 import ttnn
 
+from muse_glimmer.tt.fast import FastAttnPrepOp, FastConcatGateOp
+
 from .decode import packed_decode_forward
 from .kv_cache import PAGE_BLOCK_SIZE, init_kv_cache, swa_ring_page_count
 from .prefill import prefill_forward
@@ -83,6 +85,30 @@ class MuseGlimmerAttention:
         )
         self.prefill_tail = None
         self.pending_tail = None
+        if (
+            stream_decode
+            and self.weights.stream_wqkv_gate is not None
+            and self.weights.stream_o_proj is not None
+            and config.head_dim % 64 == 0
+            and config.num_attention_heads <= 32
+        ):
+            self.fast_attn_prep = FastAttnPrepOp(
+                device,
+                num_q_heads=config.num_attention_heads,
+                num_kv_heads=config.num_key_value_heads,
+                head_dim=config.head_dim,
+                eps=config.rms_norm_eps,
+                has_rope=config.has_rope,
+            )
+            self.fast_concat_gate = FastConcatGateOp(
+                device,
+                num_q_heads=config.num_attention_heads,
+                head_dim=config.head_dim,
+                qkv_dim=qkv_dim,
+            )
+        else:
+            self.fast_attn_prep = None
+            self.fast_concat_gate = None
 
     def reset_prefill_state(self):
         for pair in (self.prefill_tail, self.pending_tail):
@@ -147,6 +173,8 @@ class MuseGlimmerAttention:
             rope_packed,
             packed.get("retain_tail", False),
             ring_pages=self.ring_pages,
+            fast_attn_prep=self.fast_attn_prep,
+            fast_concat_gate=self.fast_concat_gate,
         )
         return output
 

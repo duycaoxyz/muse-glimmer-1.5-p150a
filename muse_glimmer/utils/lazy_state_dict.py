@@ -137,12 +137,23 @@ class LazyStateDict(Mapping[str, torch.Tensor]):
         model_path: Path,
         base_prefix: str = "",
         *,
+        lora_gguf: Optional[str | Path] = None,
+        lora_scale: float = 1.0,
+        _lora=None,
         _full_to_file: Optional[dict[str, str]] = None,
         _readers: Optional[dict[str, _ShardReader]] = None,
     ):
         self._model_path = Path(model_path)
         self._base_prefix = base_prefix
         self._readers: dict[str, _ShardReader] = {} if _readers is None else _readers
+        if _lora is not None:
+            self._lora = _lora
+        elif lora_gguf is not None:
+            from muse_glimmer.utils.lora_gguf import GgufLoraAdapter
+
+            self._lora = GgufLoraAdapter(lora_gguf, scale=lora_scale)
+        else:
+            self._lora = None
 
         if _full_to_file is None:
             index_path = self._model_path / "model.safetensors.index.json"
@@ -199,9 +210,19 @@ class LazyStateDict(Mapping[str, torch.Tensor]):
         return LazyStateDict(
             self._model_path,
             base_prefix=f"{self._full_key(key)}.",
+            _lora=self._lora,
             _full_to_file=self._full_to_file,
             _readers=self._readers,
         )
+
+    def cache_tag_for(self, *keys: str) -> Optional[str]:
+        """Return the LoRA cache tag if any of the given relative keys is modified by an attached LoRA."""
+        if self._lora is None:
+            return None
+        for key in keys:
+            if self._lora.has_key(self._full_key(key)):
+                return self._lora.cache_tag
+        return None
 
     def _has_fractional_q4(self, full_key: str) -> bool:
         if not full_key.endswith(".weight"):
@@ -252,12 +273,17 @@ class LazyStateDict(Mapping[str, torch.Tensor]):
         filename = self._full_to_file.get(full_key)
         if filename is None:
             if self._has_fractional_q4(full_key):
-                return self._load_fractional_q4(full_key)
+                tensor = self._load_fractional_q4(full_key)
+                if self._lora is not None and self._lora.has_key(full_key):
+                    tensor = self._lora.apply_to_tensor(full_key, tensor)
+                return tensor
             raise KeyError(key)
         logger.info(f"Loading HF tensor {full_key} from {filename}")
         tensor = self._get_reader(filename).get_tensor(full_key)
         if tensor.dtype == torch.float32:
             tensor = tensor.to(torch.bfloat16)
+        if self._lora is not None and self._lora.has_key(full_key):
+            tensor = self._lora.apply_to_tensor(full_key, tensor)
         logger.info(f"Loaded HF tensor {full_key} with shape {tuple(tensor.shape)} and dtype {tensor.dtype}")
         return tensor
 
@@ -277,11 +303,16 @@ class LazyStateDict(Mapping[str, torch.Tensor]):
                 packed = self._get_reader(self._full_to_file[packed_key]).get_tensor_rows(packed_key, row_indices)
                 scale = self._get_reader(self._full_to_file[scale_key]).get_tensor_rows(scale_key, row_indices)
                 offset = self._get_reader(self._full_to_file[offset_key]).get_tensor_rows(offset_key, row_indices)
-                return self._dequant_fractional_q4(packed, scale, offset)
+                tensor = self._dequant_fractional_q4(packed, scale, offset)
+                if self._lora is not None and self._lora.has_key(full_key):
+                    tensor = self._lora.apply_to_rows(full_key, tensor, row_indices)
+                return tensor
             raise KeyError(key)
         tensor = self._get_reader(filename).get_tensor_rows(full_key, row_indices)
         if tensor.dtype == torch.float32:
             tensor = tensor.to(torch.bfloat16)
+        if self._lora is not None and self._lora.has_key(full_key):
+            tensor = self._lora.apply_to_rows(full_key, tensor, row_indices)
         return tensor
 
     def __contains__(self, key: object) -> bool:

@@ -41,6 +41,8 @@ def packed_decode_forward(
     rope_packed=None,
     retain_tail=True,
     ring_pages: int = 0,
+    fast_attn_prep=None,
+    fast_concat_gate=None,
 ):
     """Verify a physical packed block while every query shares one paged cache."""
     if kv_cache is None:
@@ -51,6 +53,80 @@ def packed_decode_forward(
     num_kv_heads = config.num_key_value_heads
     head_dim = config.head_dim
     l1 = ttnn.L1_MEMORY_CONFIG
+    k_cache, v_cache = kv_cache
+
+    use_fast_fused = (
+        fast_attn_prep is not None
+        and fast_concat_gate is not None
+        and weights.stream_wqkv_gate is not None
+        and weights.stream_o_proj is not None
+        and packed_p == ttnn.TILE_SIZE
+        and not retain_tail
+    )
+    if use_fast_fused:
+        qg = weights.stream_wqkv_gate(hidden_states, rows=real_p, x_first=True)
+        cos = sin = None
+        owns_rope = False
+        if config.has_rope:
+            if rope_packed is None:
+                cos = ttnn.unsqueeze_to_4D(ttnn.embedding(position_idx, cos_cache, layout=ttnn.TILE_LAYOUT))
+                sin = ttnn.unsqueeze_to_4D(ttnn.embedding(position_idx, sin_cache, layout=ttnn.TILE_LAYOUT))
+                owns_rope = True
+            else:
+                cos, sin = rope_packed
+        q, k, v = fast_attn_prep(qg, cos, sin, real_p=real_p)
+        if owns_rope:
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
+
+        write_k, write_v = k, v
+        if write_k.dtype != k_cache.dtype:
+            write_k = ttnn.typecast(k, k_cache.dtype)
+            ttnn.deallocate(k)
+        if write_v.dtype != v_cache.dtype:
+            write_v = ttnn.typecast(v, v_cache.dtype)
+            ttnn.deallocate(v)
+        packed_kv_update(
+            k_cache,
+            v_cache,
+            write_k,
+            write_v,
+            position_idx,
+            count=real_p,
+            ring_pages=ring_pages,
+        )
+        ttnn.deallocate(write_k)
+        ttnn.deallocate(write_v)
+
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
+            q_chunk_size=32,
+            k_chunk_size=64,
+            exp_approx_mode=False,
+            max_cores_per_head_batch=(
+                PACKED_SDPA_LONG_MAX_CORES
+                if page_index * 64 >= PACKED_SDPA_LONG_CONTEXT
+                else PACKED_SDPA_SHORT_MAX_CORES
+            ),
+        )
+        sdpa_out = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+            q,
+            k_cache,
+            v_cache,
+            page_table,
+            cur_pos_tensor=cur_pos,
+            scale=config.attention_scale,
+            sliding_window_size=config.sliding_window if config.is_sliding else None,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            program_config=program_config,
+        )
+        ttnn.deallocate(q)
+        gated = fast_concat_gate(sdpa_out, qg, real_p=real_p)
+        ttnn.deallocate(sdpa_out)
+        ttnn.deallocate(qg)
+        output = weights.stream_o_proj(gated, rows=real_p, x_first=True)
+        ttnn.deallocate(gated)
+        return output, None
 
     xqkv, precomputed_gate = apply_qkv_and_gate_projection(
         hidden_states,
@@ -79,7 +155,6 @@ def packed_decode_forward(
             ttnn.deallocate(cos)
             ttnn.deallocate(sin)
 
-    k_cache, v_cache = kv_cache
     write_k = ttnn.slice(
         k,
         [0, 0, 0, 0],
