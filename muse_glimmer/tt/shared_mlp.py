@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import os
+
 import ttnn
 
 from muse_glimmer.tt.fast import (
@@ -12,6 +14,7 @@ from muse_glimmer.tt.fast import (
     StreamDecodeMatmul,
     StreamUnstreamer,
     choose_preset_for_shape,
+    prefill_glu_mlp,
     stream_weight_torch,
 )
 from muse_glimmer.tt.matmul_config import decode_1d_program_config, prefill_2d_program_config
@@ -167,28 +170,43 @@ class SharedMLP:
                 output = self.stream_down(intermediate, rows=rows, x_first=True)
                 intermediate.deallocate(True)
                 return output
-            # Prefill path: bit-exact on-device tile unstream -> 2D 11x10 multicast matmul -> immediate free.
+            # Prefill path: bit-exact on-device tile unstream -> stock 2D multicast SwiGLU (3.40 ms/layer on p150a)
+            # or opt-in fused FP32-acc prefill_glu (MUSE_PREFILL_GLU=1) -> immediate free.
             gate_w, up_w = self.unstream_gate_up()
-            gate_up_pc = prefill_2d_program_config(
-                self.device, m_dim, self.hidden_size, self.intermediate_size, gate_w.dtype
-            )
-            gate = ttnn.linear(
-                hidden_states,
-                gate_w,
-                program_config=gate_up_pc,
-                compute_kernel_config=self.compute_kernel_config,
-            )
-            gate_w.deallocate(True)
-            up = ttnn.linear(
-                hidden_states,
-                up_w,
-                program_config=gate_up_pc,
-                compute_kernel_config=self.compute_kernel_config,
-            )
-            up_w.deallocate(True)
-            intermediate = ttnn.multiply(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
-            gate.deallocate(True)
-            up.deallocate(True)
+            use_prefill_glu = os.getenv("MUSE_PREFILL_GLU", "0") == "1" and m_dim >= 256
+            intermediate = None
+            if use_prefill_glu:
+                intermediate = prefill_glu_mlp(
+                    hidden_states,
+                    gate_w,
+                    up_w,
+                    math_fidelity=self.compute_kernel_config.math_fidelity,
+                    mode=os.getenv("MUSE_PREFILL_GLU_MODE", "exact"),
+                )
+            if intermediate is not None:
+                gate_w.deallocate(True)
+                up_w.deallocate(True)
+            else:
+                gate_up_pc = prefill_2d_program_config(
+                    self.device, m_dim, self.hidden_size, self.intermediate_size, gate_w.dtype
+                )
+                gate = ttnn.linear(
+                    hidden_states,
+                    gate_w,
+                    program_config=gate_up_pc,
+                    compute_kernel_config=self.compute_kernel_config,
+                )
+                gate_w.deallocate(True)
+                up = ttnn.linear(
+                    hidden_states,
+                    up_w,
+                    program_config=gate_up_pc,
+                    compute_kernel_config=self.compute_kernel_config,
+                )
+                up_w.deallocate(True)
+                intermediate = ttnn.multiply(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
+                gate.deallocate(True)
+                up.deallocate(True)
             down_w = self.unstream_down()
             down_pc = prefill_2d_program_config(
                 self.device, m_dim, self.intermediate_size, self.hidden_size, down_w.dtype

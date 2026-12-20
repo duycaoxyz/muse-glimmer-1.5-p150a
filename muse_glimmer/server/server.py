@@ -30,6 +30,7 @@ from muse_glimmer.server.protocol import (
 from muse_glimmer.tt.common import DEFAULT_MODEL_PATH, create_tt_model
 from muse_glimmer.tt.dflash2 import DFlash2Config, DFlash2Drafter
 from muse_glimmer.tt.dflash2.rope import build_rope_cache
+from muse_glimmer.tt.dflash2.selector import accept_tree
 from muse_glimmer.tt.dflash2.topk import TOPK_PER_CHUNK, device_chunked_topk, merge_chunked_topk, vocab_chunk_ranges
 from transformers import AutoTokenizer, GenerationConfig
 
@@ -118,7 +119,13 @@ class Engine:
         assistant_cache_path: str | None = None,
         *,
         use_dflash: bool = True,
+        attention_dtype=ttnn.bfloat8_b,
         dflash_mlp_dtype=ttnn.bfloat8_b,
+        dflash_attention_dtype=ttnn.bfloat8_b,
+        dflash_fc_dtype=ttnn.bfloat8_b,
+        tree_verify: bool = False,
+        tree_temp: float = 0.7,
+        tree_max_context: int = 0,
         use_trace: bool = False,
         trace_mode: str | None = None,
         kv_cache_dtype="auto",
@@ -148,6 +155,10 @@ class Engine:
         self.use_dflash = bool(use_dflash)
         self.stream_decode = bool(stream_decode)
         self.swa_ring_buffer = bool(swa_ring_buffer)
+        self.tree_verify = bool(tree_verify and self.use_dflash and self.stream_decode)
+        self.tree_temp = float(tree_temp)
+        self.tree_max_context = int(tree_max_context)
+        self._active_tree_verify = self.tree_verify
         self.prefill_chunk_size = int(prefill_chunk_size)
         self.prefix_cache_snapshots = max(0, int(prefix_cache_snapshots))
         self._prefix_snapshots: OrderedDict[tuple[int, ...], dict] = OrderedDict()
@@ -171,30 +182,55 @@ class Engine:
             mesh_device,
             max_seq_len=max_seq_len,
             model_path=self.model_path,
+            attention_dtype=attention_dtype,
             lm_head_dtype=lm_head_dtype,
             kv_cache_dtype=kv_cache_dtype,
             mlp_bfp8_layers=mlp_bfp8_layers,
             mlp_down_bfp8_layers=mlp_down_bfp8_layers,
             stream_decode=self.stream_decode,
             swa_ring_buffer=self.swa_ring_buffer,
+            tree_verify=self.tree_verify,
             lora_gguf=lora_gguf,
             lora_scale=lora_scale,
         )
-        decode_page_ids = torch.arange(max_seq_len // KV_PAGE_SIZE, dtype=torch.int32).reshape(1, -1)
+        total_pages = max_seq_len // KV_PAGE_SIZE
+        page_table_cols = ((total_pages + 7) // 8) * 8
+        decode_page_ids = (
+            torch.arange(page_table_cols, dtype=torch.int32).clamp(max=max(total_pages - 1, 0)).reshape(1, -1)
+        )
+        self._decode_page_table_base = decode_page_ids.repeat(PHYSICAL_VERIFY_TOKENS, 1).contiguous()
+        self._decode_page_table_cpu = self._decode_page_table_base.clone()
         self.decode_page_table = self._to_tt(
-            decode_page_ids.repeat(PHYSICAL_VERIFY_TOKENS, 1),
+            self._decode_page_table_cpu,
             dtype=ttnn.int32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
         if self.model.swa_ring_pages > 0:
             swa_decode_page_ids = (decode_page_ids % self.model.swa_ring_pages).to(torch.int32)
+            self._swa_decode_page_table_base = swa_decode_page_ids.repeat(PHYSICAL_VERIFY_TOKENS, 1).contiguous()
+            self._swa_decode_page_table_cpu = self._swa_decode_page_table_base.clone()
             self.swa_decode_page_table = self._to_tt(
-                swa_decode_page_ids.repeat(PHYSICAL_VERIFY_TOKENS, 1),
+                self._swa_decode_page_table_cpu,
                 dtype=ttnn.int32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
             )
         else:
+            self._swa_decode_page_table_base = self._decode_page_table_base
+            self._swa_decode_page_table_cpu = self._decode_page_table_cpu
             self.swa_decode_page_table = self.decode_page_table
+
+        self._tree_meta = (
+            self._to_tt(
+                torch.zeros(1, 96, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+            if self.tree_verify
+            else None
+        )
+        self._tree_prev = 0
+        self._tree_winner = 0
+        self._tree_last_pg = -1
 
         self._verify_hidden = self._to_tt(
             torch.zeros(1, 1, PHYSICAL_VERIFY_TOKENS, self.model.hidden_size, dtype=torch.bfloat16)
@@ -253,19 +289,21 @@ class Engine:
             if self.dflash_config.block_size != 16:
                 raise ValueError(f"Expected native DFlash2 block_size=16, got {self.dflash_config.block_size}")
             self.model.configure_aux_taps(self.dflash_config.target_layer_ids)
-            dtype_tag = "bfp8" if dflash_mlp_dtype == ttnn.bfloat8_b else "bfp4"
-            cache_dir = (
-                Path(assistant_cache_path)
-                if assistant_cache_path
-                else (Path(self.assistant_path) / f"tensor_cache_muse_glimmer_15_dflash2_attn_bfp8_mlp_{dtype_tag}")
-            )
+            mlp_tag = "bfp8" if dflash_mlp_dtype == ttnn.bfloat8_b else "bfp4"
+            attn_tag = "bfp8" if dflash_attention_dtype == ttnn.bfloat8_b else "bfp4"
+            fc_tag = "bfp8" if dflash_fc_dtype == ttnn.bfloat8_b else "bfp4"
+            if attn_tag == "bfp8" and fc_tag == "bfp8":
+                default_cache_name = f"tensor_cache_muse_glimmer_15_dflash2_attn_bfp8_mlp_{mlp_tag}"
+            else:
+                default_cache_name = f"tensor_cache_muse_glimmer_15_dflash2_attn_{attn_tag}_mlp_{mlp_tag}_fc_{fc_tag}"
+            cache_dir = Path(assistant_cache_path) if assistant_cache_path else (Path(self.assistant_path) / default_cache_name)
             self.drafter = DFlash2Drafter(
                 mesh_device=mesh_device,
                 config=self.dflash_config,
                 cache_dir=str(cache_dir),
-                attention_dtype=ttnn.bfloat8_b,
+                attention_dtype=dflash_attention_dtype,
                 mlp_dtype=dflash_mlp_dtype,
-                fc_dtype=ttnn.bfloat8_b,
+                fc_dtype=dflash_fc_dtype,
                 safetensors_dir=self.assistant_path,
                 target_lm_head=self.model.lm_head_weight,
                 target_fast_head=self.model.fast_head,
@@ -294,6 +332,22 @@ class Engine:
                 torch.full((1, self.dflash_config.block_size), -1, dtype=torch.int32),
                 dtype=ttnn.int32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+            self._tree_gather = (
+                self._to_tt(torch.eye(PHYSICAL_VERIFY_TOKENS, dtype=torch.bfloat16).reshape(1, 1, PHYSICAL_VERIFY_TOKENS, PHYSICAL_VERIFY_TOKENS))
+                if self.tree_verify
+                else None
+            )
+            self._tree_gather_ck = (
+                ttnn.init_device_compute_kernel_config(
+                    mesh_device.arch(),
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=True,
+                    packer_l1_acc=False,
+                )
+                if self.tree_verify
+                else None
             )
             mask_columns = torch.arange(DFLASH_CACHE_CAPACITY).unsqueeze(0)
             mask_lengths = torch.arange(DFLASH_CACHE_CAPACITY + 1).unsqueeze(1)
@@ -344,6 +398,50 @@ class Engine:
             self.anchor_cache = self.drafter.init_anchor_cache()
         self.cached_token_ids.clear()
         self.cached_next_token = None
+        if self.tree_verify:
+            self._tree_prev = 0
+            self._tree_winner = 0
+            self._restore_canonical_tree_pages()
+
+    def _restore_canonical_tree_pages(self):
+        if not self.tree_verify or self._tree_last_pg < 0:
+            return
+        pg = self._tree_last_pg
+        cols = int(self._decode_page_table_cpu.shape[1])
+        end = min(pg + 2, cols)
+        self._decode_page_table_cpu[16:, pg:end] = self._decode_page_table_base[16:, pg:end]
+        self._copy_to_device(
+            self.decode_page_table,
+            self._decode_page_table_cpu,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        if self.model.swa_ring_pages > 0:
+            self._swa_decode_page_table_cpu[16:, pg:end] = self._swa_decode_page_table_base[16:, pg:end]
+            self._copy_to_device(
+                self.swa_decode_page_table,
+                self._swa_decode_page_table_cpu,
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+        self._tree_last_pg = -1
+
+    def _finalize_tree_state(self):
+        if not self.tree_verify:
+            return
+        if self._tree_winner >= 16 and self._decode_absolute_position > self._tree_prev:
+            meta = torch.zeros(1, 96, dtype=torch.int32)
+            meta[0, 0] = int(self._decode_absolute_position)
+            meta[0, 1] = int(self._tree_prev)
+            meta[0, 2] = int(self._tree_winner)
+            self._copy_to_device(self._tree_meta, meta, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            self._flush_host_copies()
+            self.model.promote_tree_winner(self._tree_meta)
+            ttnn.synchronize_device(self.mesh_device)
+        self._tree_prev = 0
+        self._tree_winner = 0
+        self._restore_canonical_tree_pages()
+        self._flush_host_copies()
 
     def _tokenize(
         self,
@@ -589,9 +687,73 @@ class Engine:
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
 
+    def _refresh_verify_tree(self, tree: tuple[list[int], list[int], list[int]], start: int):
+        y, parent, depth = tree
+        if len(y) != PHYSICAL_VERIFY_TOKENS:
+            raise ValueError(f"Tree verify requires {PHYSICAL_VERIFY_TOKENS} nodes, got {len(y)}")
+        embeddings = self._normalized_embeddings(torch.tensor(y, dtype=torch.long).reshape(1, PHYSICAL_VERIFY_TOKENS))
+        self._copy_to_device(
+            self._verify_hidden,
+            embeddings.unsqueeze(0),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        pos = torch.tensor(depth, dtype=torch.int32) + int(start)
+        self._copy_to_device(
+            self._verify_position_idx,
+            pos.reshape(1, PHYSICAL_VERIFY_TOKENS),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        self._copy_to_device(
+            self._verify_cur_pos,
+            pos,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        meta_vals = [int(start), int(self._tree_prev), int(self._tree_winner)] + list(depth) + [0] + list(parent[1:])
+        meta_vals.extend([0] * (96 - len(meta_vals)))
+        meta = torch.tensor([meta_vals], dtype=torch.int32)
+        self._copy_to_device(self._tree_meta, meta, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+        pg = int(start) // KV_PAGE_SIZE
+        if pg != self._tree_last_pg:
+            cols = int(self._decode_page_table_cpu.shape[1])
+            if self._tree_last_pg >= 0:
+                old_end = min(self._tree_last_pg + 2, cols)
+                self._decode_page_table_cpu[16:, self._tree_last_pg : old_end] = self._decode_page_table_base[
+                    16:, self._tree_last_pg : old_end
+                ]
+                if self.model.swa_ring_pages > 0:
+                    self._swa_decode_page_table_cpu[16:, self._tree_last_pg : old_end] = self._swa_decode_page_table_base[
+                        16:, self._tree_last_pg : old_end
+                    ]
+            g_base = self.model.global_tree_scratch_base
+            g_scratch = torch.arange(g_base, g_base + 32, dtype=torch.int32).reshape(16, 2)
+            end = min(pg + 2, cols)
+            self._decode_page_table_cpu[16:, pg:end] = g_scratch[:, : end - pg]
+            self._copy_to_device(
+                self.decode_page_table,
+                self._decode_page_table_cpu,
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+            if self.model.swa_ring_pages > 0:
+                s_base = self.model.swa_tree_scratch_base
+                s_scratch = torch.arange(s_base, s_base + 32, dtype=torch.int32).reshape(16, 2)
+                self._swa_decode_page_table_cpu[16:, pg:end] = s_scratch[:, : end - pg]
+                self._copy_to_device(
+                    self.swa_decode_page_table,
+                    self._swa_decode_page_table_cpu,
+                    dtype=ttnn.int32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                )
+            self._tree_last_pg = pg
+
     def _verify_trace_forward(self, *, force_single: bool = False):
         use_aux = self.use_dflash and not force_single
-        real_p = self.dflash_config.block_size if use_aux else 1
+        use_tree = bool(use_aux and self._active_tree_verify)
+        real_p = PHYSICAL_VERIFY_TOKENS if use_tree else (self.dflash_config.block_size if use_aux else 1)
         use_fast_argmax = self.model.fast_head is not None and not self.lm_head_cpu_rescore
         rope_packed = {}
         for layer_type, (cos_cache, sin_cache) in self.model.rope_caches_2d.items():
@@ -603,21 +765,24 @@ class Engine:
             )
             rope_packed[layer_type] = (cos, sin)
         hidden = ttnn.clone(self._verify_hidden, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        packed = {
+            "p": PHYSICAL_VERIFY_TOKENS,
+            "real_p": real_p,
+            "position_idx": self._verify_position_idx,
+            "cur_pos": self._verify_cur_pos,
+            "page_index": self._decode_absolute_position // KV_PAGE_SIZE,
+            "page_offset": self._decode_absolute_position % KV_PAGE_SIZE,
+            "rope_packed": rope_packed,
+            "page_table": self.decode_page_table,
+            "swa_page_table": self.swa_decode_page_table,
+            "retain_tail": False,
+        }
+        if use_tree:
+            packed["tree_meta"] = self._tree_meta
         out = self.model(
             hidden,
             is_decode=True,
-            packed={
-                "p": PHYSICAL_VERIFY_TOKENS,
-                "real_p": real_p,
-                "position_idx": self._verify_position_idx,
-                "cur_pos": self._verify_cur_pos,
-                "page_index": self._decode_absolute_position // KV_PAGE_SIZE,
-                "page_offset": self._decode_absolute_position % KV_PAGE_SIZE,
-                "rope_packed": rope_packed,
-                "page_table": self.decode_page_table,
-                "swa_page_table": self.swa_decode_page_table,
-                "retain_tail": False,
-            },
+            packed=packed,
             return_aux_hidden=use_aux,
             return_final_hidden=self.lm_head_cpu_rescore,
             argmax_ids_out=self._verify_ids if use_fast_argmax else None,
@@ -658,22 +823,29 @@ class Engine:
             ttnn.deallocate(sin)
 
     def _append_trace_forward(self):
-        # Keep all 32 rows so DFlash2 fc (33280->6656) and kv_proj hit the streaming/1D
-        # matmul path; fixed_append_forward slices rows 0..block-1 and pre-ropes K into cache.
+        # Keep 16-row `th=16` streaming layout for DFlash2 fc (33280->6656, 1.06 MB L1) and kv_proj.
+        # In tree mode, multiply by the 1-tile one-hot gather matrix `_tree_gather` [32,32] so the
+        # <=16 winning tree nodes land in rows 0..len(visited)-1 at consecutive positions `_draft_position_idx`.
         rope_cos, rope_sin = self.model.rope_caches_2d["sliding_attention"]
-        cos_a = ttnn.unsqueeze_to_4D(
-            ttnn.embedding(self._draft_position_idx, rope_cos, layout=ttnn.TILE_LAYOUT)
-        )
-        sin_a = ttnn.unsqueeze_to_4D(
-            ttnn.embedding(self._draft_position_idx, rope_sin, layout=ttnn.TILE_LAYOUT)
-        )
+        cos_a = ttnn.unsqueeze_to_4D(ttnn.embedding(self._draft_position_idx, rope_cos, layout=ttnn.TILE_LAYOUT))
+        sin_a = ttnn.unsqueeze_to_4D(ttnn.embedding(self._draft_position_idx, rope_sin, layout=ttnn.TILE_LAYOUT))
         combined = ttnn.concat(list(self._verify_taps), dim=3)
+        if self._active_tree_verify:
+            gathered = ttnn.matmul(
+                self._tree_gather,
+                combined,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                compute_kernel_config=self._tree_gather_ck,
+            )
+            ttnn.deallocate(combined)
+            combined = gathered
         self.drafter.fixed_append_forward(
             self.fixed_anchor_caches,
             combined,
             self._anchor_write_pos,
             cos_a=cos_a,
             sin_a=sin_a,
+            block=self.dflash_config.block_size,
         )
         ttnn.deallocate(combined)
         ttnn.deallocate(cos_a)
@@ -685,11 +857,20 @@ class Engine:
         if self._decode_trace_ids:
             raise RuntimeError("Decode traces are already active")
         if self.use_dflash:
-            masked_pos = torch.full((1, self.dflash_config.block_size), -1, dtype=torch.int32)
-            self._copy_to_device(self._draft_write_pos, masked_pos, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
-            self._copy_to_device(self._anchor_write_pos, masked_pos, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
-            empty_verify = torch.zeros(self.dflash_config.block_size, dtype=torch.long)
-            self._refresh_verify(empty_verify)
+            masked_draft = torch.full((1, self.dflash_config.block_size), -1, dtype=torch.int32)
+            masked_anchor = torch.full((1, self.dflash_config.block_size), -1, dtype=torch.int32)
+            self._copy_to_device(self._draft_write_pos, masked_draft, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            self._copy_to_device(self._anchor_write_pos, masked_anchor, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            if self._active_tree_verify:
+                self._tree_prev = 0
+                self._tree_winner = 0
+                dummy_y = [0] * PHYSICAL_VERIFY_TOKENS
+                dummy_par = [-1] + list(range(15)) + [0] * 16
+                dummy_dep = list(range(16)) + [1] * 16
+                self._refresh_verify_tree((dummy_y, dummy_par, dummy_dep), self._decode_absolute_position)
+            else:
+                empty_verify = torch.zeros(self.dflash_config.block_size, dtype=torch.long)
+                self._refresh_verify(empty_verify)
             self._flush_host_copies()
             ttnn.synchronize_device(self.mesh_device)
             if self.trace_mode == "verify":
@@ -726,6 +907,9 @@ class Engine:
             ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=0)
             trace_ids[name] = trace_id
         ttnn.synchronize_device(self.mesh_device)
+        if self.tree_verify:
+            self._tree_prev = 0
+            self._tree_winner = 0
         self._decode_trace_ids = trace_ids
 
     def _release_decode_traces(self):
@@ -765,8 +949,14 @@ class Engine:
         best_idx = scores.argmax(dim=-1)
         return cand_ids.gather(-1, best_idx.unsqueeze(-1)).squeeze(-1).tolist()
 
-    def _append_fixed_anchors(self, committed_count: int):
+    def _append_fixed_anchors(self, committed_count: int, *, tree_nodes: list[int] | None = None):
         block = self.dflash_config.block_size
+        if tree_nodes is not None:
+            committed_count = len(tree_nodes)
+            gather = torch.zeros(1, 1, PHYSICAL_VERIFY_TOKENS, PHYSICAL_VERIFY_TOKENS, dtype=torch.bfloat16)
+            for step_k, row_idx in enumerate(tree_nodes):
+                gather[0, 0, step_k, int(row_idx)] = 1.0
+            self._copy_to_device(self._tree_gather, gather, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
         write_pos = torch.full((1, block), -1, dtype=torch.int32)
         if committed_count > 0:
             write_pos[0, :committed_count] = torch.arange(
@@ -927,6 +1117,8 @@ class Engine:
                 ttnn.synchronize_device(self.mesh_device)
                 breakdown[name] += time.perf_counter() - started
 
+        self._tree_prev = 0
+        self._tree_winner = 0
         while len(generated) < max_new_tokens and generated[-1] not in eos_ids:
             draft_started = stage_start()
             self._refresh_fixed_draft(bonus)
@@ -943,7 +1135,12 @@ class Engine:
             stage_end("draft", draft_started)
 
             select_started = stage_start()
-            drafts = self.drafter.select_draft_tokens(topk_vals, topk_ids, hidden_proj, bonus)
+            if self._active_tree_verify:
+                tree = self.drafter.select_draft_tree(
+                    topk_vals, topk_ids, hidden_proj, bonus, temp=self.tree_temp, tree_size=PHYSICAL_VERIFY_TOKENS
+                )
+            else:
+                drafts = self.drafter.select_draft_tokens(topk_vals, topk_ids, hidden_proj, bonus)
             if "draft" not in self._decode_trace_ids:
                 ttnn.deallocate(topk_vals)
                 ttnn.deallocate(topk_ids)
@@ -951,8 +1148,12 @@ class Engine:
             stage_end("select", select_started)
 
             verify_started = stage_start()
-            verify_ids = torch.tensor([bonus] + drafts, dtype=torch.long)
-            self._refresh_verify(verify_ids)
+            start_pos = self._decode_absolute_position
+            if self._active_tree_verify:
+                self._refresh_verify_tree(tree, start_pos)
+            else:
+                verify_ids = torch.tensor([bonus] + drafts, dtype=torch.long)
+                self._refresh_verify(verify_ids)
             self._flush_host_copies()
             if "verify" in self._decode_trace_ids:
                 ttnn.execute_trace(self.mesh_device, self._decode_trace_ids["verify"], cq_id=0, blocking=True)
@@ -961,38 +1162,61 @@ class Engine:
             stage_end("verify", verify_started)
 
             readback_started = stage_start()
-            target_top1 = self._read_verify_top1(self.dflash_config.block_size)
+            target_top1 = self._read_verify_top1(
+                PHYSICAL_VERIFY_TOKENS if self._active_tree_verify else self.dflash_config.block_size
+            )
             stage_end("readback", readback_started)
 
-            matches = 0
-            while matches < len(drafts) and drafts[matches] == target_top1[matches]:
-                matches += 1
-            accepted_counts.append(matches)
-
             room = max_new_tokens - len(generated)
-            accepted_count = min(matches, room)
-            for index, token in enumerate(drafts[:accepted_count]):
-                if token in eos_ids:
-                    accepted_count = index + 1
+            if self._active_tree_verify:
+                emitted, visited = accept_tree(tree, target_top1, limit=room, eos=eos_ids)
+                matches = len(visited) - 1
+                accepted_counts.append(matches)
+                self._tree_prev = start_pos
+                self._tree_winner = int(visited[-1])
+                commit_started = stage_start()
+                self._append_fixed_anchors(len(visited), tree_nodes=visited)
+                stage_end("commit", commit_started)
+                committed_ids = [tree[0][idx] for idx in visited]
+                self.cached_token_ids.extend(committed_ids)
+                self.cached_next_token = int(emitted[-1])
+                generated.extend(emitted)
+                if len(generated) >= max_new_tokens or generated[-1] in eos_ids:
+                    if on_token_ids:
+                        on_token_ids(list(generated[:max_new_tokens]))
                     break
-            committed_inputs = accepted_count + 1
-            commit_started = stage_start()
-            self._append_fixed_anchors(committed_inputs)
-            stage_end("commit", commit_started)
-            committed_ids = [bonus] + drafts[:accepted_count]
-            self.cached_token_ids.extend(committed_ids)
-            self.cached_next_token = int(target_top1[committed_inputs - 1])
-
-            accepted = drafts[:accepted_count]
-            generated.extend(accepted)
-            if len(generated) >= max_new_tokens or any(token in eos_ids for token in accepted):
+                bonus = int(emitted[-1])
                 if on_token_ids:
-                    on_token_ids(list(generated[:max_new_tokens]))
-                break
-            bonus = int(target_top1[matches])
-            generated.append(bonus)
-            if on_token_ids:
-                on_token_ids(list(generated))
+                    on_token_ids(list(generated))
+            else:
+                matches = 0
+                while matches < len(drafts) and drafts[matches] == target_top1[matches]:
+                    matches += 1
+                accepted_counts.append(matches)
+
+                accepted_count = min(matches, room)
+                for index, token in enumerate(drafts[:accepted_count]):
+                    if token in eos_ids:
+                        accepted_count = index + 1
+                        break
+                committed_inputs = accepted_count + 1
+                commit_started = stage_start()
+                self._append_fixed_anchors(committed_inputs)
+                stage_end("commit", commit_started)
+                committed_ids = [bonus] + drafts[:accepted_count]
+                self.cached_token_ids.extend(committed_ids)
+                self.cached_next_token = int(target_top1[committed_inputs - 1])
+
+                accepted = drafts[:accepted_count]
+                generated.extend(accepted)
+                if len(generated) >= max_new_tokens or any(token in eos_ids for token in accepted):
+                    if on_token_ids:
+                        on_token_ids(list(generated[:max_new_tokens]))
+                    break
+                bonus = int(target_top1[matches])
+                generated.append(bonus)
+                if on_token_ids:
+                    on_token_ids(list(generated))
 
             # Optional prose auto-backoff: if rolling acceptance drops below spec_min_accept,
             # switch to traced 1-token target-only decode for the remainder of this completion.
@@ -1001,6 +1225,7 @@ class Engine:
                 and len(accepted_counts) >= self.spec_backoff_window
                 and (sum(accepted_counts[-self.spec_backoff_window :]) / self.spec_backoff_window) < self.spec_min_accept
             ):
+                self._finalize_tree_state()
                 while len(generated) < max_new_tokens and generated[-1] not in eos_ids:
                     verify_ids = torch.tensor([bonus], dtype=torch.long)
                     self._refresh_verify(verify_ids, force_single=True)
@@ -1018,6 +1243,9 @@ class Engine:
                     if on_token_ids:
                         on_token_ids(list(generated))
                 break
+
+        # Tree canonical promotion runs in generate()'s finally block after traces are released
+        # (only run inline here when backing off mid-generation to 1-token verify_1).
 
         generated = generated[:max_new_tokens]
         for index, token in enumerate(generated):
@@ -1209,6 +1437,9 @@ class Engine:
         dflash_prompt_state = self.drafter.clone_anchor_cache(self.anchor_cache) if self.use_dflash else None
         cache_snapshot_seconds = 0.0
         decode_seconds = 0.0
+        self._active_tree_verify = bool(
+            self.tree_verify and (self.tree_max_context <= 0 or prompt_len < self.tree_max_context)
+        )
         try:
             self._prepare_fixed_decode(max_new_tokens)
             self._capture_decode_traces()
@@ -1232,6 +1463,8 @@ class Engine:
         finally:
             if self._decode_trace_ids:
                 self._release_decode_traces()
+            if self.tree_verify:
+                self._finalize_tree_state()
             restore_started = time.perf_counter()
             self.model.restore_prefill_state(target_prompt_state)
             if self.use_dflash:
@@ -1467,10 +1700,46 @@ def run_server(args=None):
     parser.add_argument("--assistant-cache-path")
     parser.add_argument("--no-dflash", action="store_true", help="Disable DFlash2 speculative decoding (target-only)")
     parser.add_argument(
+        "--attention-dtype",
+        choices=("bfp4", "bfp8"),
+        default="bfp8",
+        help="Target 52-layer attention projection precision (bfp4 cuts ~4.6 ms verify + 2.2 GB DRAM on GPTQ weights)",
+    )
+    parser.add_argument(
         "--dflash-mlp-dtype",
         choices=("bfp4", "bfp8"),
         default="bfp8",
-        help="DFlash2 MLP weight precision on device (bfp8 recommended for high acceptance; bfp4 saves ~1 GB VRAM)",
+        help="DFlash2 MLP weight precision on device (bfp4 saves ~1 GB VRAM and ~1.5 ms draft)",
+    )
+    parser.add_argument(
+        "--dflash-attn-dtype",
+        choices=("bfp4", "bfp8"),
+        default="bfp8",
+        help="DFlash2 5-layer attention projection precision on device",
+    )
+    parser.add_argument(
+        "--dflash-fc-dtype",
+        choices=("bfp4", "bfp8"),
+        default="bfp8",
+        help="DFlash2 target-tap fc projection precision on device",
+    )
+    parser.add_argument(
+        "--tree-verify",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable 32-row speculative tree verification (1 anchor + 15 main + 16 alternates; default: on)",
+    )
+    parser.add_argument(
+        "--tree-temp",
+        type=float,
+        default=0.7,
+        help="Proposal temperature for 32-row DFlash2 tree branch expansion (default: 0.7)",
+    )
+    parser.add_argument(
+        "--tree-max-context",
+        type=int,
+        default=0,
+        help="Auto-switch from 32-row tree verify to 16-row linear verify at prompts >= N tokens (0=always tree, default: 0)",
     )
     parser.add_argument("--max-seq-len", type=int, default=8192)
     parser.add_argument(
@@ -1548,7 +1817,10 @@ def run_server(args=None):
     opts = parser.parse_args(args)
 
     trace_mode = "none" if opts.no_trace else ("all" if opts.use_trace else opts.trace_mode)
+    attention_dtype = ttnn.bfloat4_b if opts.attention_dtype == "bfp4" else ttnn.bfloat8_b
     dflash_mlp_dtype = ttnn.bfloat8_b if opts.dflash_mlp_dtype == "bfp8" else ttnn.bfloat4_b
+    dflash_attn_dtype = ttnn.bfloat8_b if opts.dflash_attn_dtype == "bfp8" else ttnn.bfloat4_b
+    dflash_fc_dtype = ttnn.bfloat8_b if opts.dflash_fc_dtype == "bfp8" else ttnn.bfloat4_b
     kv_cache_dtype = opts.kv_cache_dtype
     lm_head_dtype = ttnn.bfloat4_b if opts.lm_head_dtype == "bfp4" else ttnn.bfloat8_b
     mesh_device = ttnn.open_mesh_device(
@@ -1562,7 +1834,13 @@ def run_server(args=None):
         opts.max_seq_len,
         assistant_cache_path=opts.assistant_cache_path,
         use_dflash=not opts.no_dflash,
+        attention_dtype=attention_dtype,
         dflash_mlp_dtype=dflash_mlp_dtype,
+        dflash_attention_dtype=dflash_attn_dtype,
+        dflash_fc_dtype=dflash_fc_dtype,
+        tree_verify=opts.tree_verify,
+        tree_temp=opts.tree_temp,
+        tree_max_context=opts.tree_max_context,
         trace_mode=trace_mode,
         kv_cache_dtype=kv_cache_dtype,
         lm_head_dtype=lm_head_dtype,

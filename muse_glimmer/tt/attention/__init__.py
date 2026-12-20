@@ -8,10 +8,10 @@ import math
 import torch
 import ttnn
 
-from muse_glimmer.tt.fast import FastAttnPrepOp, FastConcatGateOp
+from muse_glimmer.tt.fast import FastAttnPrepKvOp, FastAttnPrepOp, FastConcatGateOp
 
 from .decode import packed_decode_forward
-from .kv_cache import PAGE_BLOCK_SIZE, init_kv_cache, swa_ring_page_count
+from .kv_cache import PAGE_BLOCK_SIZE, TREE_SCRATCH_PAGES, init_kv_cache, swa_ring_page_count
 from .prefill import prefill_forward
 from .weights import load_attention_weights
 
@@ -44,6 +44,7 @@ class MuseGlimmerAttention:
         *,
         stream_decode: bool = False,
         swa_ring_buffer: bool = True,
+        tree_verify: bool = False,
     ):
         if device.get_num_devices() != 1:
             raise ValueError("Muse Glimmer attention supports one device only")
@@ -67,12 +68,21 @@ class MuseGlimmerAttention:
             if (swa_ring_buffer and config.is_sliding)
             else 0
         )
+        total_pages = max_seq_len // PAGE_BLOCK_SIZE
+        self.tree_verify = bool(tree_verify)
+        self.tree_scratch_base = (self.ring_pages or total_pages) if self.tree_verify else 0
         self.kv_cache = (
-            init_kv_cache(device, config, max_seq_len, kv_cache_dtype, num_pages=self.ring_pages or None)
+            init_kv_cache(
+                device,
+                config,
+                max_seq_len,
+                kv_cache_dtype,
+                num_pages=self.ring_pages or None,
+                extra_pages=TREE_SCRATCH_PAGES if self.tree_verify else 0,
+            )
             if create_kv_cache
             else None
         )
-        total_pages = max_seq_len // PAGE_BLOCK_SIZE
         page_ids = torch.arange(total_pages, dtype=torch.int32)
         if self.ring_pages > 0:
             page_ids = page_ids % self.ring_pages
@@ -100,6 +110,16 @@ class MuseGlimmerAttention:
                 eps=config.rms_norm_eps,
                 has_rope=config.has_rope,
             )
+            self.fast_attn_prep_kv = FastAttnPrepKvOp(
+                device,
+                num_q_heads=config.num_attention_heads,
+                num_kv_heads=config.num_key_value_heads,
+                head_dim=config.head_dim,
+                eps=config.rms_norm_eps,
+                has_rope=config.has_rope,
+                ring_pages=self.ring_pages,
+                scratch_base=self.tree_scratch_base,
+            )
             self.fast_concat_gate = FastConcatGateOp(
                 device,
                 num_q_heads=config.num_attention_heads,
@@ -108,7 +128,15 @@ class MuseGlimmerAttention:
             )
         else:
             self.fast_attn_prep = None
+            self.fast_attn_prep_kv = None
             self.fast_concat_gate = None
+
+    def promote_tree_winner(self, kv_meta, kv_cache=None):
+        cache = kv_cache or self.kv_cache
+        if cache is None or self.fast_attn_prep_kv is None or not self.tree_verify:
+            return
+        k_cache, v_cache = cache
+        self.fast_attn_prep_kv.promote_winner(k_cache, v_cache, kv_meta)
 
     def reset_prefill_state(self):
         for pair in (self.prefill_tail, self.pending_tail):
@@ -174,9 +202,17 @@ class MuseGlimmerAttention:
             packed.get("retain_tail", False),
             ring_pages=self.ring_pages,
             fast_attn_prep=self.fast_attn_prep,
+            fast_attn_prep_kv=self.fast_attn_prep_kv,
             fast_concat_gate=self.fast_concat_gate,
+            tree_meta=packed.get("tree_meta"),
         )
         return output
 
 
-__all__ = ["MuseGlimmerAttention", "MuseGlimmerAttentionConfig", "PAGE_BLOCK_SIZE", "swa_ring_page_count"]
+__all__ = [
+    "MuseGlimmerAttention",
+    "MuseGlimmerAttentionConfig",
+    "PAGE_BLOCK_SIZE",
+    "TREE_SCRATCH_PAGES",
+    "swa_ring_page_count",
+]

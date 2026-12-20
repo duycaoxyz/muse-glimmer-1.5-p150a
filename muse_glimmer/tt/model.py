@@ -77,6 +77,7 @@ class MuseGlimmerModel:
         mlp_down_bfp8_layers=None,
         stream_decode: bool = True,
         swa_ring_buffer: bool = True,
+        tree_verify: bool = False,
     ):
         if device.get_num_devices() != 1:
             raise ValueError("Muse Glimmer supports one device only")
@@ -91,12 +92,14 @@ class MuseGlimmerModel:
         self.page_block_size = PAGE_BLOCK_SIZE
         self.stream_decode = bool(stream_decode)
         self.swa_ring_buffer = bool(swa_ring_buffer)
+        self.tree_verify = bool(tree_verify)
         self._state_dict = state_dict
         self._embed_key = "model.language_model.embed_tokens.weight"
         self._embed_weight_cpu = None
 
         self.rope_caches, self.rope_caches_2d = create_rope_caches(device, hf_config, max_seq_len)
         total_pages = max_seq_len // self.page_block_size
+        self.total_pages = total_pages
         # SDPA requires page_table stick width to be a multiple of 32 bytes (8 int32 entries).
         page_table_cols = ((total_pages + 7) // 8) * 8
         page_ids = (
@@ -114,6 +117,8 @@ class MuseGlimmerModel:
         self.swa_ring_pages = (
             swa_ring_page_count(hf_config.sliding_window, max_seq_len) if self.swa_ring_buffer else 0
         )
+        self.global_tree_scratch_base = total_pages if self.tree_verify else 0
+        self.swa_tree_scratch_base = (self.swa_ring_pages or total_pages) if self.tree_verify else 0
         if self.swa_ring_pages > 0:
             swa_page_ids = (page_ids % self.swa_ring_pages).to(torch.int32)
             self.swa_page_table = ttnn.from_torch(
@@ -195,6 +200,9 @@ class MuseGlimmerModel:
         full_bfp8_set = set(mlp_bfp8_layers or ())
         down_bfp8_set = set(mlp_down_bfp8_layers or ()) | full_bfp8_set
         self.layers = []
+        attn_cache_root = (
+            (mlp_cache_path or tensor_cache_path) if attention_dtype == ttnn.bfloat4_b else tensor_cache_path
+        )
         for layer_idx in range(layer_count):
             logger.info(f"Loading Muse Glimmer decoder layer {layer_idx + 1}/{layer_count}")
             is_sliding = hf_config.layer_types[layer_idx] == "sliding_attention"
@@ -218,8 +226,10 @@ class MuseGlimmerModel:
                     layer_kv_dtype,
                     mlp_down_dtype=layer_down_dtype,
                     mlp_down_cache_path=layer_down_cache,
+                    attn_cache_path=attn_cache_root,
                     stream_decode=self.stream_decode,
                     swa_ring_buffer=self.swa_ring_buffer,
+                    tree_verify=self.tree_verify,
                 )
             )
         self.tt_kv_cache = [layer.self_attn.kv_cache for layer in self.layers]
@@ -279,6 +289,13 @@ class MuseGlimmerModel:
     def commit_decode_tails(self, count):
         for layer in self.layers:
             layer.self_attn.commit_pending_tail(count)
+
+    def promote_tree_winner(self, kv_meta):
+        """Promote the last winning alternate tree branch into canonical KV pages across all layers."""
+        if not self.tree_verify:
+            return
+        for layer in self.layers:
+            layer.self_attn.promote_tree_winner(kv_meta)
 
     def snapshot_kv_to_host(self, token_count: int) -> dict:
         """Snapshot live KV pages (13 global layers up to token_count + 39 SWA ring tails) to host RAM."""

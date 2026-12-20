@@ -27,7 +27,13 @@ def main():
         default=os.getenv("MUSE_ASSISTANT_DIR", "./weights/Muse-Glimmer-1.5-30B-assistant"),
     )
     parser.add_argument("--max-seq-len", type=int, default=65536)
+    parser.add_argument("--attention-dtype", choices=("bfp4", "bfp8"), default="bfp8")
     parser.add_argument("--dflash-mlp-dtype", choices=("bfp4", "bfp8"), default="bfp8")
+    parser.add_argument("--dflash-attn-dtype", choices=("bfp4", "bfp8"), default="bfp8")
+    parser.add_argument("--dflash-fc-dtype", choices=("bfp4", "bfp8"), default="bfp8")
+    parser.add_argument("--tree-verify", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--tree-temp", type=float, default=0.7)
+    parser.add_argument("--tree-max-context", type=int, default=0)
     parser.add_argument("--kv-cache-dtype", choices=("auto", "hybrid", "k8v4", "bf16", "bfp8"), default="auto")
     parser.add_argument("--prefill-chunk-size", type=int, default=2048)
     parser.add_argument("--prefix-cache-snapshots", type=int, default=0)
@@ -47,7 +53,10 @@ def main():
     args = parser.parse_args()
 
     trace_mode = "none" if args.no_trace else ("all" if args.use_trace else args.trace_mode)
+    attention_dtype = ttnn.bfloat4_b if args.attention_dtype == "bfp4" else ttnn.bfloat8_b
     mlp_dtype = ttnn.bfloat8_b if args.dflash_mlp_dtype == "bfp8" else ttnn.bfloat4_b
+    dflash_attn_dtype = ttnn.bfloat8_b if args.dflash_attn_dtype == "bfp8" else ttnn.bfloat4_b
+    dflash_fc_dtype = ttnn.bfloat8_b if args.dflash_fc_dtype == "bfp8" else ttnn.bfloat4_b
     kv_cache_dtype = args.kv_cache_dtype
     lm_head_dtype = ttnn.bfloat4_b if args.lm_head_dtype == "bfp4" else ttnn.bfloat8_b
     t_load0 = time.perf_counter()
@@ -59,7 +68,12 @@ def main():
     results = {
         "max_seq_len": args.max_seq_len,
         "use_dflash": not args.no_dflash,
+        "attention_dtype": args.attention_dtype,
         "dflash_mlp_dtype": args.dflash_mlp_dtype,
+        "dflash_attn_dtype": args.dflash_attn_dtype,
+        "dflash_fc_dtype": args.dflash_fc_dtype,
+        "tree_verify": bool(args.tree_verify and not args.no_dflash),
+        "tree_temp": args.tree_temp,
         "kv_cache_dtype": args.kv_cache_dtype,
         "prefill_chunk_size": args.prefill_chunk_size,
         "mlp_bfp8_layers": list(mlp_bfp8_layers) if mlp_bfp8_layers else [],
@@ -80,7 +94,13 @@ def main():
             args.assistant_path,
             max_seq_len=args.max_seq_len,
             use_dflash=not args.no_dflash,
+            attention_dtype=attention_dtype,
             dflash_mlp_dtype=mlp_dtype,
+            dflash_attention_dtype=dflash_attn_dtype,
+            dflash_fc_dtype=dflash_fc_dtype,
+            tree_verify=args.tree_verify,
+            tree_temp=args.tree_temp,
+            tree_max_context=args.tree_max_context,
             trace_mode=trace_mode,
             kv_cache_dtype=kv_cache_dtype,
             lm_head_dtype=lm_head_dtype,

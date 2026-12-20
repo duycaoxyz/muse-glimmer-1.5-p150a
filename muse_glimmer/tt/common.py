@@ -60,6 +60,7 @@ def create_tt_model(
     mlp_down_bfp8_layers=None,
     stream_decode: bool = True,
     swa_ring_buffer: bool = True,
+    tree_verify: bool = False,
     lora_gguf=None,
     lora_scale: float = 1.0,
 ):
@@ -74,6 +75,8 @@ def create_tt_model(
     model_args = MuseGlimmerModelArgs.from_hf_path(model_path)
     state_dict = MuseGlimmerModelArgs.load_state_dict(model_path, lora_gguf=lora_gguf, lora_scale=lora_scale)
 
+    # Keep shared norms / BFP8 lm_head in the BFP8 cache dir; MuseGlimmerModel routes BFP4 attention to mlp_cache_path.
+    base_cache_dtype = ttnn.bfloat8_b if attention_dtype == ttnn.bfloat4_b else attention_dtype
     model = MuseGlimmerModel(
         device=mesh_device,
         hf_config=model_args,
@@ -81,7 +84,7 @@ def create_tt_model(
         attention_dtype=attention_dtype,
         mlp_dtype=mlp_dtype,
         lm_head_dtype=lm_head_dtype,
-        tensor_cache_path=str(model_args.weight_cache_path(model_path, attention_dtype)),
+        tensor_cache_path=str(model_args.weight_cache_path(model_path, base_cache_dtype)),
         mlp_cache_path=str(model_args.weight_cache_path(model_path, mlp_dtype)),
         max_seq_len=max_seq_len,
         create_kv_cache=True,
@@ -91,5 +94,6 @@ def create_tt_model(
         mlp_down_bfp8_layers=mlp_down_bfp8_layers,
         stream_decode=stream_decode,
         swa_ring_buffer=swa_ring_buffer,
+        tree_verify=tree_verify,
     )
     return model_args, model, model.tt_kv_cache, state_dict

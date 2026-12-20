@@ -284,8 +284,8 @@ class FastHead:
 
     def argmax_only(self, x: ttnn.Tensor, ids: ttnn.Tensor, *, rows: int) -> ttnn.Tensor:
         """Compute softcapped logits in L1 and write per-row uint32 argmax into `ids` (zero logit DRAM write)."""
-        if not 1 <= rows <= 16:
-            raise ValueError(f"FastHead.argmax_only supports 1 <= rows <= 16, got {rows}")
+        if not 1 <= rows <= 32:
+            raise ValueError(f"FastHead.argmax_only supports 1 <= rows <= 32, got {rows}")
         key = (rows, True, False, False, False, str(x.memory_config()))
         self._progs.setdefault(key, CachedProgram()).run(
             [x, self.weight, self._dummy_out, ids],

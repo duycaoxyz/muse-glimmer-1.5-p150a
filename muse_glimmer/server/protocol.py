@@ -29,7 +29,7 @@ class IncrementalMuseResponse:
     """Extract stable user-visible deltas from Muse's addressed token stream."""
 
     _segment = re.compile(
-        r"(?:^|<\|start\|>)assistant\s+to=(?P<recipient>[^<\s]+)<\|message\|>"
+        r"(?:^|<\|start\|>)assistant(?:\s+to=(?P<recipient>[^<\s]+))?<\|message\|>"
         r"(?P<body>.*?)(?=<\|(?:eom|eot|start)\|>|$)",
         re.DOTALL,
     )
@@ -52,9 +52,14 @@ class IncrementalMuseResponse:
         reasoning = []
         for match in self._segment.finditer(wire):
             body = self._without_partial_control_token(match.group("body"))
-            if match.group("recipient") == "user":
+            recipient = match.group("recipient")
+            if recipient is None:
+                if body.lstrip().startswith("<atem:"):
+                    continue
+                recipient = "user"
+            if recipient == "user":
                 content.append(body)
-            elif match.group("recipient") == "self":
+            elif recipient == "self":
                 reasoning.append(body)
         return "".join(content), "".join(reasoning)
 
@@ -137,6 +142,17 @@ def _fallback_content(raw_generation: str) -> str | None:
     return visible or None
 
 
+def _normalize_unaddressed_assistant(raw_generation: str) -> str:
+    normalized = re.sub(
+        r"<\|start\|>assistant<\|message\|>(?!\s*<atem:)",
+        "<|start|>assistant to=user<|message|>",
+        raw_generation,
+    )
+    if re.match(r"^<\|message\|>(?!\s*<atem:)", normalized):
+        normalized = " to=user" + normalized
+    return normalized
+
+
 def parse_tokenizer_response(
     tokenizer,
     response: str | list[int],
@@ -149,6 +165,10 @@ def parse_tokenizer_response(
     raw_generation = response if isinstance(response, str) else tokenizer.decode(response, skip_special_tokens=False)
     try:
         parsed = tokenizer.parse_response(response, prefix="<|start|>assistant", tools=tools)
+        if not parsed.get("content") and not parsed.get("tool_calls"):
+            normalized_raw = _normalize_unaddressed_assistant(raw_generation)
+            if normalized_raw != raw_generation:
+                parsed = tokenizer.parse_response(normalized_raw, prefix="<|start|>assistant", tools=tools)
     except (AttributeError, TypeError, ValueError):
         parsed = {"role": "assistant", "content": _fallback_content(raw_generation)}
 

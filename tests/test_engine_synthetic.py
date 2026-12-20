@@ -149,7 +149,8 @@ def _make_synthetic_checkpoints(tmp_path):
     return target_dir, asst_dir
 
 
-def test_engine_path_a_vs_path_b_traces_and_api(tmp_path):
+def test_engine_path_a_vs_path_b_traces_and_api(tmp_path, monkeypatch):
+    monkeypatch.setenv("TT_CACHE_PATH", str(tmp_path / "target_cache"))
     target_dir, asst_dir = _make_synthetic_checkpoints(tmp_path)
     dev = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), trace_region_size=128_000_000)
     try:
@@ -170,10 +171,40 @@ def test_engine_path_a_vs_path_b_traces_and_api(tmp_path):
                 max_seq_len=512,
                 use_dflash=True,
                 dflash_mlp_dtype=ttnn.bfloat8_b,
+                tree_verify=False,
             )
             res_b = eng_b.generate("Hello synthetic Muse Glimmer 1.5", max_new_tokens=24, reasoning_strength="low")
             print(f"[synthetic Engine] Path A={res_a.token_ids[:10]} Path B={res_b.token_ids[:10]} accepted={res_b.accepted_drafts}")
             assert res_b.token_ids == res_a.token_ids, f"Greedy mismatch: A={res_a.token_ids} vs B={res_b.token_ids}"
+
+            # 32-row Tree Verification + all-BFP4 attention/DFlash2 + Metal traces parity test
+            eng_tree = Engine(
+                dev,
+                str(target_dir),
+                str(asst_dir),
+                max_seq_len=512,
+                use_dflash=True,
+                attention_dtype=ttnn.bfloat8_b,
+                dflash_mlp_dtype=ttnn.bfloat4_b,
+                dflash_attention_dtype=ttnn.bfloat4_b,
+                dflash_fc_dtype=ttnn.bfloat4_b,
+                tree_verify=True,
+                trace_mode="all",
+            )
+            res_tree = eng_tree.generate("Hello synthetic Muse Glimmer 1.5", max_new_tokens=24, reasoning_strength="low")
+            print(f"[synthetic Tree] Path A={res_a.token_ids[:10]} Tree={res_tree.token_ids[:10]} accepted={res_tree.accepted_drafts}")
+            assert res_tree.token_ids == res_a.token_ids, f"Tree greedy mismatch: A={res_a.token_ids} vs Tree={res_tree.token_ids}"
+
+            # Multi-turn follow-up after tree generation confirms promote_tree_winner left canonical KV intact
+            tree_turn2 = eng_tree.generate(
+                [
+                    {"role": "user", "content": "Hello synthetic Muse Glimmer 1.5"},
+                    {"role": "assistant", "content": "Follow up turn"},
+                ],
+                max_new_tokens=16,
+                reasoning_strength="low",
+            )
+            assert tree_turn2.cached_prompt_tokens > 0 and len(tree_turn2.token_ids) == 16
 
             # Multi-turn prefix cache reuse test
             res_b2 = eng_b.generate(

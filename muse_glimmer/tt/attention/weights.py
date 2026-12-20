@@ -112,7 +112,7 @@ def load_attention_weights(
         )
         del o_host
 
-        fidelity = ttnn.MathFidelity.HiFi2
+        fidelity = ttnn.MathFidelity.LoFi if weight_dtype == ttnn.bfloat4_b else ttnn.MathFidelity.HiFi2
         return AttentionWeights(
             wqkv=None,
             gate_proj=None,

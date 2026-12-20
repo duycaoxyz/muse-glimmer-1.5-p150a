@@ -3,6 +3,7 @@
 """Standalone Blackhole p150a DRAM-streaming decode kernels for Muse-Glimmer-1.5-30B."""
 
 from .attn_prep import FastAttnPrepOp
+from .attn_prep_kv import FastAttnPrepKvOp
 from .common import CachedProgram, TILE_BYTES, plan_noc0_workers, row_ranges, stream_workers
 from .concat_gate import FastConcatGateOp
 from .decode_matmul import (
@@ -24,11 +25,13 @@ from .head import (
     head_weight_torch,
     pad_vocab_for_stream,
 )
+from .prefill_glu import glu_matmul, prefill_glu_mlp
 from .rms_norm import FastRMSNormOp
 from .unstream import StreamUnstreamer
 
 __all__ = [
     "CachedProgram",
+    "FastAttnPrepKvOp",
     "FastAttnPrepOp",
     "FastConcatGateOp",
     "FastHead",
@@ -42,11 +45,13 @@ __all__ = [
     "TILE_BYTES",
     "choose_head_preset",
     "choose_preset_for_shape",
+    "glu_matmul",
     "glu_weight",
     "head_weight_from_state_dict",
     "head_weight_torch",
     "pad_vocab_for_stream",
     "plan_noc0_workers",
+    "prefill_glu_mlp",
     "row_ranges",
     "stream_columns",
     "stream_layout",

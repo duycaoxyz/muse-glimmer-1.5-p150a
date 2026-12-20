@@ -146,7 +146,8 @@ def load_dflash2_weights(
         )
 
     def load_conv(prefix: str) -> TtDynamicCausalConv:
-        proj_w = matmul(f"{prefix}.kernel_projection.weight", attention_dtype)
+        # Keep tiny [6656, 416] dynamic-conv projection in BFP8 even when attention is BFP4.
+        proj_w = matmul(f"{prefix}.kernel_projection.weight", ttnn.bfloat8_b)
         base_key = f"{prefix}.base_kernel"
         base_raw = None
         base_tensors: list[list[ttnn.Tensor]] = []

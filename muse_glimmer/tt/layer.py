@@ -28,8 +28,10 @@ class MuseGlimmerDecoderLayer:
         kv_cache_dtype=ttnn.bfloat16,
         mlp_down_dtype=None,
         mlp_down_cache_path=None,
+        attn_cache_path=None,
         stream_decode: bool = True,
         swa_ring_buffer: bool = True,
+        tree_verify: bool = False,
     ):
         layer_state = substate(state_dict, f"model.language_model.layers.{layer_idx}")
 
@@ -49,7 +51,8 @@ class MuseGlimmerDecoderLayer:
         self.pre_feedforward_layernorm = norm("pre_feedforward_layernorm", hf_config.rms_norm_eps)
         self.post_feedforward_layernorm = norm("post_feedforward_layernorm", hf_config.post_norm_eps)
 
-        attention_cache = f"{tensor_cache_path}/layer_{layer_idx}/self_attn" if tensor_cache_path else None
+        attn_cache_root = attn_cache_path or tensor_cache_path
+        attention_cache = f"{attn_cache_root}/layer_{layer_idx}/self_attn" if attn_cache_root else None
         self.self_attn = MuseGlimmerAttention(
             device,
             MuseGlimmerAttentionConfig(hf_config, layer_idx),
@@ -61,6 +64,7 @@ class MuseGlimmerDecoderLayer:
             attention_dtype,
             stream_decode=stream_decode,
             swa_ring_buffer=swa_ring_buffer,
+            tree_verify=tree_verify,
         )
         mlp_cache = f"{mlp_cache_path}/layer_{layer_idx}/mlp" if mlp_cache_path else None
         down_cache = f"{mlp_down_cache_path}/layer_{layer_idx}/mlp" if mlp_down_cache_path else mlp_cache

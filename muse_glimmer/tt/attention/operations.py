@@ -11,18 +11,19 @@ from muse_glimmer.tt.matmul_config import decode_1d_program_config, prefill_2d_p
 _ATTN_CK_CACHE = {}
 
 
-def _attn_compute_config(device):
-    arch = device.arch()
-    cfg = _ATTN_CK_CACHE.get(arch)
+def _attn_compute_config(device, weight_dtype=ttnn.bfloat8_b):
+    fid = ttnn.MathFidelity.LoFi if weight_dtype == ttnn.bfloat4_b else ttnn.MathFidelity.HiFi2
+    key = (device.arch(), fid)
+    cfg = _ATTN_CK_CACHE.get(key)
     if cfg is None:
         cfg = ttnn.init_device_compute_kernel_config(
-            arch,
-            math_fidelity=ttnn.MathFidelity.HiFi2,
+            device.arch(),
+            math_fidelity=fid,
             math_approx_mode=False,
             fp32_dest_acc_en=False,
             packer_l1_acc=True,
         )
-        _ATTN_CK_CACHE[arch] = cfg
+        _ATTN_CK_CACHE[key] = cfg
     return cfg
 
 
@@ -40,7 +41,7 @@ def _attn_linear(x, weight, *, memory_config=None):
         weight,
         memory_config=memory_config,
         program_config=pc,
-        compute_kernel_config=_attn_compute_config(dev),
+        compute_kernel_config=_attn_compute_config(dev, weight.dtype),
     )
 
 

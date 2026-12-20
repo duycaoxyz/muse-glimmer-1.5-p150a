@@ -42,7 +42,9 @@ def packed_decode_forward(
     retain_tail=True,
     ring_pages: int = 0,
     fast_attn_prep=None,
+    fast_attn_prep_kv=None,
     fast_concat_gate=None,
+    tree_meta=None,
 ):
     """Verify a physical packed block while every query shares one paged cache."""
     if kv_cache is None:
@@ -56,7 +58,7 @@ def packed_decode_forward(
     k_cache, v_cache = kv_cache
 
     use_fast_fused = (
-        fast_attn_prep is not None
+        (fast_attn_prep_kv is not None or fast_attn_prep is not None)
         and fast_concat_gate is not None
         and weights.stream_wqkv_gate is not None
         and weights.stream_o_proj is not None
@@ -74,29 +76,45 @@ def packed_decode_forward(
                 owns_rope = True
             else:
                 cos, sin = rope_packed
-        q, k, v = fast_attn_prep(qg, cos, sin, real_p=real_p)
-        if owns_rope:
-            ttnn.deallocate(cos)
-            ttnn.deallocate(sin)
+        if fast_attn_prep_kv is not None:
+            is_tree = tree_meta is not None
+            q = fast_attn_prep_kv(
+                qg,
+                k_cache,
+                v_cache,
+                tree_meta if is_tree else position_idx,
+                cos,
+                sin,
+                real_p=real_p,
+                tree_mode=1 if is_tree else 0,
+            )
+            if owns_rope:
+                ttnn.deallocate(cos)
+                ttnn.deallocate(sin)
+        else:
+            q, k, v = fast_attn_prep(qg, cos, sin, real_p=real_p)
+            if owns_rope:
+                ttnn.deallocate(cos)
+                ttnn.deallocate(sin)
 
-        write_k, write_v = k, v
-        if write_k.dtype != k_cache.dtype:
-            write_k = ttnn.typecast(k, k_cache.dtype)
-            ttnn.deallocate(k)
-        if write_v.dtype != v_cache.dtype:
-            write_v = ttnn.typecast(v, v_cache.dtype)
-            ttnn.deallocate(v)
-        packed_kv_update(
-            k_cache,
-            v_cache,
-            write_k,
-            write_v,
-            position_idx,
-            count=real_p,
-            ring_pages=ring_pages,
-        )
-        ttnn.deallocate(write_k)
-        ttnn.deallocate(write_v)
+            write_k, write_v = k, v
+            if write_k.dtype != k_cache.dtype:
+                write_k = ttnn.typecast(k, k_cache.dtype)
+                ttnn.deallocate(k)
+            if write_v.dtype != v_cache.dtype:
+                write_v = ttnn.typecast(v, v_cache.dtype)
+                ttnn.deallocate(v)
+            packed_kv_update(
+                k_cache,
+                v_cache,
+                write_k,
+                write_v,
+                position_idx,
+                count=real_p,
+                ring_pages=ring_pages,
+            )
+            ttnn.deallocate(write_k)
+            ttnn.deallocate(write_v)
 
         program_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),

@@ -7,6 +7,7 @@ import ttnn
 
 
 PAGE_BLOCK_SIZE = 64
+TREE_SCRATCH_PAGES = 32
 
 
 def swa_ring_page_count(
@@ -34,6 +35,7 @@ def init_kv_cache(
     cache_dtype=ttnn.bfloat16,
     block_size=PAGE_BLOCK_SIZE,
     num_pages: int | None = None,
+    extra_pages: int = 0,
 ):
     if device.get_num_devices() != 1:
         raise ValueError("Muse Glimmer supports one device only")
@@ -43,7 +45,7 @@ def init_kv_cache(
         k_dtype, v_dtype = cache_dtype
     else:
         k_dtype = v_dtype = cache_dtype
-    pages = int(num_pages) if num_pages else (max_seq_len // block_size)
+    pages = (int(num_pages) if num_pages else (max_seq_len // block_size)) + int(extra_pages)
     shape = [pages, config.num_key_value_heads, block_size, config.head_dim]
 
     def allocate(dtype):

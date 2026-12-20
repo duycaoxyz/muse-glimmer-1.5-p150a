@@ -633,8 +633,15 @@ def verify_cpp_parity():
     assert on_grid_cpp and on_grid_bf16, "Quantized weights must lie strictly on Tensix bfloat4_b grid"
 
 
-def write_hf_overlay_directory(src_model_dir: Path, out_dir: Path, layer_files: dict[int, str], num_layers: int):
-    """Create a standard HF checkpoint directory combining symlinked non-MLP shards + new GPTQ MLP shards."""
+def write_hf_overlay_directory(
+    src_model_dir: Path,
+    out_dir: Path,
+    layer_files: dict[int, str],
+    num_layers: int,
+    *,
+    quantize_attn: bool = False,
+):
+    """Create a standard HF checkpoint directory combining symlinked untouched shards + new GPTQ shards."""
     out_dir.mkdir(parents=True, exist_ok=True)
     for item in src_model_dir.iterdir():
         if item.name == "model.safetensors.index.json" or item.name.startswith("tensor_cache"):
@@ -651,14 +658,161 @@ def write_hf_overlay_directory(src_model_dir: Path, out_dir: Path, layer_files: 
         for proj in ("gate_proj", "up_proj", "down_proj"):
             key = f"model.language_model.layers.{layer_idx}.mlp.{proj}.weight"
             weight_map[key] = fname
+        if quantize_attn:
+            for proj in ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"):
+                key = f"model.language_model.layers.{layer_idx}.self_attn.{proj}.weight"
+                weight_map[key] = fname
     out_index = {
         "metadata": {
             **src_index.get("metadata", {}),
-            "quantization": "tensix-bfp4-gptq-exp-search",
+            "quantization": "tensix-all-bfp4-gptq-exp-search" if quantize_attn else "tensix-bfp4-gptq-exp-search",
         },
         "weight_map": weight_map,
     }
     (out_dir / "model.safetensors.index.json").write_text(json.dumps(out_index, indent=2), encoding="utf-8")
+
+
+def _quantize_dflash2_assistant(
+    assistant_path: Path,
+    out_dir: Path,
+    tap_hiddens_cpu: dict[int, list[torch.Tensor]],
+    *,
+    damp: float = 0.05,
+    down_groups: int = 4,
+    num_threads: int = 12,
+):
+    """Quantize 5-layer DFlash2 BF16 assistant (fc, attn, MLP) onto bfloat4_b using quantized target taps."""
+    from muse_glimmer.tt.dflash2.config import DFlash2Config
+    from muse_glimmer.utils.lazy_state_dict import LazyStateDict
+
+    t0 = time.perf_counter()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for item in assistant_path.iterdir():
+        if item.name == "model.safetensors" or item.name.startswith("tensor_cache"):
+            continue
+        dst = out_dir / item.name
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        dst.symlink_to(item.resolve())
+
+    cfg = DFlash2Config.from_hf_path(assistant_path)
+    sd = LazyStateDict(assistant_path)
+    try:
+        all_keys = list(sd.keys())
+        out_tensors: dict[str, torch.Tensor] = {}
+
+        # Concatenate target tap hidden states: [N_tok, 5 * H]
+        num_chunks = len(next(iter(tap_hiddens_cpu.values())))
+        aux_chunks = [
+            torch.cat([tap_hiddens_cpu[l_idx][c][0, 0] for l_idx in cfg.target_layer_ids], dim=-1)
+            for c in range(num_chunks)
+        ]
+        x_fc = torch.cat(aux_chunks, dim=0)  # [N_tok, 33280]
+        print(f"[dflash2] Quantizing fc {tuple(sd['fc.weight'].shape)} on {x_fc.shape[0]} target tap tokens...", flush=True)
+        q_fc = gptq_search_blockdiag(
+            sd["fc.weight"].float(),
+            x_fc,
+            num_groups=len(cfg.target_layer_ids),
+            block=128,
+            damp=damp,
+            num_threads=num_threads,
+        )
+        q_fc_bf16 = q_fc.to(torch.bfloat16).contiguous()
+        out_tensors["fc.weight"] = q_fc_bf16
+
+        # Project taps through quantized fc + hidden_norm to obtain real DFlash2 context states
+        hn_w = sd["hidden_norm.weight"].float()
+        ctx_all = (x_fc.float() @ q_fc_bf16.float().T)
+        ctx_all = ctx_all * torch.rsqrt(ctx_all.square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps) * hn_w
+        del x_fc, q_fc, aux_chunks
+
+        # Precompute shared Hessian on normalized context states for DFlash2 layer attention & MLP
+        h_ctx = (ctx_all.T @ ctx_all).double() / max(len(ctx_all), 1)
+        prep_ctx = gptq_prep_fast(h_ctx.float(), act_order=True, damp=damp)
+        del h_ctx
+
+        # Stream through each of the 5 DFlash2 layers on CPU using context activations for calibrated GPTQ
+        cur = ctx_all
+        for l_idx in range(cfg.num_hidden_layers):
+            tl = time.perf_counter()
+            pfx = f"layers.{l_idx}"
+            # Input norm (uncentered standard RMSNorm in DFlash2)
+            in_w = sd[f"{pfx}.input_layernorm.weight"].float()
+            x_norm = cur * torch.rsqrt(cur.square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps) * in_w
+            h_in = ((x_norm.T @ x_norm).double() / max(len(x_norm), 1)).float()
+            prep_in = gptq_prep_fast(h_in, act_order=True, damp=damp)
+            del h_in
+
+            # q_proj sees x_norm; k_proj/v_proj see both x_norm and ctx_all (use combined Hessian)
+            h_kv = ((x_norm.T @ x_norm).double() + (ctx_all.T @ ctx_all).double()) / max(2 * len(x_norm), 1)
+            prep_kv = gptq_prep_fast(h_kv.float(), act_order=True, damp=damp)
+            del h_kv
+
+            for proj, prep in (
+                ("self_attn.q_proj.weight", prep_in),
+                ("self_attn.k_proj.weight", prep_kv),
+                ("self_attn.v_proj.weight", prep_kv),
+            ):
+                k = f"{pfx}.{proj}"
+                q = gptq_search_fast(sd[k].float(), prep, block=128, num_threads=num_threads)
+                out_tensors[k] = q.to(torch.bfloat16).contiguous()
+
+            # o_proj: calibrate on v_proj(x_norm) projected through head-space (well-conditioned approximation)
+            # or exp-search + damped GPTQ on v-expanded activations
+            k_o = f"{pfx}.self_attn.o_proj.weight"
+            wo = sd[k_o].float()
+            # Use v_proj(x_norm) repeated across GQA ratio (4x) as proxy input distribution for o_proj Hessian
+            v_act = x_norm @ out_tensors[f"{pfx}.self_attn.v_proj.weight"].float().T
+            gqa = cfg.num_attention_heads // cfg.num_key_value_heads
+            v_rep = (
+                v_act.reshape(len(x_norm), cfg.num_key_value_heads, 1, cfg.head_dim)
+                .expand(-1, -1, gqa, -1)
+                .reshape(len(x_norm), cfg.num_attention_heads * cfg.head_dim)
+            )
+            h_o = ((v_rep.T @ v_rep).double() / max(len(v_rep), 1)).float()
+            prep_o = gptq_prep_fast(h_o, act_order=True, damp=max(damp, 0.1))
+            q_o = gptq_search_fast(wo, prep_o, block=128, num_threads=num_threads)
+            out_tensors[k_o] = q_o.to(torch.bfloat16).contiguous()
+            # Post-attention residual proxy using actual GQA-expanded V distribution -> MLP norm
+            attn_proxy = cur + v_rep @ q_o.T
+            del v_act, v_rep, h_o, prep_o
+            post_w = sd[f"{pfx}.post_attention_layernorm.weight"].float()
+            m_in = attn_proxy * torch.rsqrt(attn_proxy.square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps) * post_w
+            h_m = ((m_in.T @ m_in).double() / max(len(m_in), 1)).float()
+            prep_m = gptq_prep_fast(h_m, act_order=True, damp=damp)
+            del h_m
+
+            k_g = f"{pfx}.mlp.gate_proj.weight"
+            k_u = f"{pfx}.mlp.up_proj.weight"
+            k_d = f"{pfx}.mlp.down_proj.weight"
+            qg = gptq_search_fast(sd[k_g].float(), prep_m, block=128, num_threads=num_threads)
+            qu = gptq_search_fast(sd[k_u].float(), prep_m, block=128, num_threads=num_threads)
+            out_tensors[k_g] = qg.to(torch.bfloat16).contiguous()
+            out_tensors[k_u] = qu.to(torch.bfloat16).contiguous()
+
+            # Compute exact SwiGLU intermediate for down_proj Hessian
+            inter = torch.nn.functional.silu(m_in @ qg.T) * (m_in @ qu.T)
+            qd = gptq_search_blockdiag(
+                sd[k_d].float(),
+                inter,
+                num_groups=down_groups,
+                block=128,
+                damp=damp,
+                num_threads=num_threads,
+            )
+            out_tensors[k_d] = qd.to(torch.bfloat16).contiguous()
+            cur = attn_proxy + (inter @ qd.T)
+            del x_norm, prep_in, prep_kv, attn_proxy, m_in, prep_m, qg, qu, inter, qd
+            print(f"[dflash2 layer {l_idx}/{cfg.num_hidden_layers}] BFP4-GPTQ done in {time.perf_counter()-tl:.2f}s", flush=True)
+
+        # Copy all untouched BF16 tensors (norms, dynamic conv, selector codebooks/proj) verbatim
+        for k in all_keys:
+            if k not in out_tensors:
+                out_tensors[k] = sd[k].contiguous()
+        save_file(out_tensors, str(out_dir / "model.safetensors"))
+        print(f"[dflash2] Saved BFP4-GPTQ assistant ({len(out_tensors)} tensors) in {time.perf_counter()-t0:.1f}s -> {out_dir}", flush=True)
+    finally:
+        sd.close()
 
 
 def main():
@@ -666,10 +820,14 @@ def main():
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--mode", choices=("gptq", "exp-search"), default="gptq")
+    parser.add_argument("--quantize-attn", action="store_true", help="Also BFP4-GPTQ all 52 target attention projections")
+    parser.add_argument("--assistant-path", type=Path, default=None, help="Optional BF16 DFlash2 assistant path to BFP4-GPTQ using quantized target taps")
+    parser.add_argument("--assistant-out-dir", type=Path, default=None, help="Output dir for BFP4-GPTQ DFlash2 assistant")
     parser.add_argument("--calib-tokens", type=int, default=8192, help="Total calibration tokens (multiple of 2048)")
     parser.add_argument("--chunk-len", type=int, default=2048)
     parser.add_argument("--down-groups", type=int, default=4, help="Block-diagonal groups for down_proj (19968 cols)")
-    parser.add_argument("--damp", type=float, default=0.01)
+    parser.add_argument("--damp", type=float, default=0.05)
+    parser.add_argument("--attn-damp", type=float, default=0.1)
     parser.add_argument("--threads", type=int, default=12)
     parser.add_argument("--max-layers", type=int, default=None, help="Limit layers for quick testing")
     parser.add_argument("--verify-only", action="store_true")
@@ -737,9 +895,22 @@ def main():
             hiddens_cpu.append(emb.to(torch.bfloat16).reshape(1, 1, seq_len, model_args.hidden_size).contiguous())
 
         layer_files = {}
+        tap_layer_set = {1, 13, 25, 37, 49} if args.assistant_path else set()
+        tap_hiddens_cpu: dict[int, list[torch.Tensor]] = {}
+        ck_hifi2 = ttnn.init_device_compute_kernel_config(
+            dev.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
         for layer_idx in range(num_layers):
             t_layer = time.perf_counter()
-            fname = f"mlp-bfp4-gptq-layer-{layer_idx:02d}.safetensors"
+            fname = (
+                f"all-bfp4-gptq-layer-{layer_idx:02d}.safetensors"
+                if args.quantize_attn
+                else f"mlp-bfp4-gptq-layer-{layer_idx:02d}.safetensors"
+            )
             fpath = args.out_dir / fname
             layer_files[layer_idx] = fname
 
@@ -749,48 +920,174 @@ def main():
             pre_ffn_ln = RMSNorm(dev, model_args.hidden_size, substate(layer_state, "pre_feedforward_layernorm"), model_args.rms_norm_eps, centered=True)
             post_ffn_ln = RMSNorm(dev, model_args.hidden_size, substate(layer_state, "post_feedforward_layernorm"), model_args.post_norm_eps, centered=True)
 
-            # Exact BF16 attention on p150a (create_kv_cache=False -> pure causal SDPA)
-            attn = MuseGlimmerAttention(
-                dev,
-                MuseGlimmerAttentionConfig(model_args, layer_idx),
-                substate(layer_state, "self_attn"),
-                tensor_cache_path=None,
-                max_seq_len=seq_len,
-                create_kv_cache=False,
-                weight_dtype=ttnn.bfloat16,
-            )
             layer_type = model_args.layer_types[layer_idx]
-            cos, sin = rope_prefill[layer_type]
+            cos, sin = rope_prefill[layer_type] if layer_type in rope_prefill else (None, None)
+            attn_cfg = MuseGlimmerAttentionConfig(model_args, layer_idx)
+            attn_cfg.device = dev
 
-            post_attn_cpu: list[torch.Tensor] = []
-            mlp_in_cpu: list[torch.Tensor] = []
-            for h_cpu in hiddens_cpu:
-                h_tt = ttnn.from_torch(h_cpu, device=dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                normed = in_ln.forward(h_tt)
-                attn_out = attn(normed, (cos, sin), is_decode=False, kv_cache=None)
-                normed.deallocate(True)
-                attn_out = post_attn_ln.forward(attn_out)
-                post_tt = ttnn.add(h_tt, attn_out)
-                h_tt.deallocate(True)
-                attn_out.deallocate(True)
-                mlp_in_tt = pre_ffn_ln.forward(post_tt)
-                post_attn_cpu.append(ttnn.to_torch(post_tt).to(torch.bfloat16).contiguous())
-                mlp_in_cpu.append(ttnn.to_torch(mlp_in_tt)[0, 0].to(torch.bfloat16).contiguous())
-                post_tt.deallocate(True)
-                mlp_in_tt.deallocate(True)
-
-            for t in (attn.weights.wqkv, attn.weights.gate_proj, attn.weights.o_proj, attn.page_table, in_ln.weight, post_attn_ln.weight, pre_ffn_ln.weight):
-                ttnn.deallocate(t)
-
+            k_q = f"model.language_model.layers.{layer_idx}.self_attn.q_proj.weight"
+            k_k = f"model.language_model.layers.{layer_idx}.self_attn.k_proj.weight"
+            k_v = f"model.language_model.layers.{layer_idx}.self_attn.v_proj.weight"
+            k_ag = f"model.language_model.layers.{layer_idx}.self_attn.gate_proj.weight"
+            k_o = f"model.language_model.layers.{layer_idx}.self_attn.o_proj.weight"
             k_gate = f"model.language_model.layers.{layer_idx}.mlp.gate_proj.weight"
             k_up = f"model.language_model.layers.{layer_idx}.mlp.up_proj.weight"
             k_down = f"model.language_model.layers.{layer_idx}.mlp.down_proj.weight"
 
-            if fpath.is_file():
-                saved = load_file(str(fpath))
-                qg_bf16 = saved[k_gate]
-                qu_bf16 = saved[k_up]
-                qd_bf16 = saved[k_down]
+            saved_dict = load_file(str(fpath)) if fpath.is_file() else None
+            attn_out_tensors: dict[str, torch.Tensor] = {}
+
+            if args.quantize_attn:
+                from muse_glimmer.tt.attention.operations import (
+                    apply_per_head_norm,
+                    apply_rope,
+                    concat_heads,
+                    split_qkv_heads_prefill,
+                )
+
+                # 1. Capture normalized attention input across all chunks
+                attn_in_cpu: list[torch.Tensor] = []
+                for h_cpu in hiddens_cpu:
+                    h_tt = ttnn.from_torch(h_cpu, device=dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    normed = in_ln.forward(h_tt)
+                    attn_in_cpu.append(ttnn.to_torch(normed)[0, 0].to(torch.bfloat16).contiguous())
+                    h_tt.deallocate(True)
+                    normed.deallocate(True)
+
+                if saved_dict is not None:
+                    qq_bf16 = saved_dict[k_q]
+                    qk_bf16 = saved_dict[k_k]
+                    qv_bf16 = saved_dict[k_v]
+                    qag_bf16 = saved_dict[k_ag]
+                    qo_bf16 = saved_dict[k_o]
+                else:
+                    h_att = torch.zeros(model_args.hidden_size, model_args.hidden_size, dtype=torch.float64)
+                    n_tok = 0
+                    for xa in attn_in_cpu:
+                        xaf = xa.float()
+                        h_att += (xaf.T @ xaf).double()
+                        n_tok += len(xaf)
+                    h_att = (h_att / max(n_tok, 1)).float()
+                    prep_att = gptq_prep_fast(h_att, act_order=True, damp=args.attn_damp)
+                    del h_att
+
+                    qq_bf16 = gptq_search_fast(state_dict[k_q].float(), prep_att, block=128, num_threads=args.threads).to(torch.bfloat16).contiguous()
+                    qk_bf16 = gptq_search_fast(state_dict[k_k].float(), prep_att, block=128, num_threads=args.threads).to(torch.bfloat16).contiguous()
+                    qv_bf16 = gptq_search_fast(state_dict[k_v].float(), prep_att, block=128, num_threads=args.threads).to(torch.bfloat16).contiguous()
+                    qag_bf16 = gptq_search_fast(state_dict[k_ag].float(), prep_att, block=128, num_threads=args.threads).to(torch.bfloat16).contiguous()
+                    del prep_att
+                    attn_out_tensors.update({k_q: qq_bf16, k_k: qk_bf16, k_v: qv_bf16, k_ag: qag_bf16})
+
+                # 2. Forward quantized Q/K/V/Gate + SDPA + sigmoid gate on p150a to get exact o_proj inputs!
+                wqkv_host = torch.cat([qq_bf16.T, qk_bf16.T, qv_bf16.T], dim=-1).unsqueeze(0).unsqueeze(0).contiguous()
+                wqkv_tt = ttnn.from_torch(wqkv_host, device=dev, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                wag_tt = ttnn.from_torch(qag_bf16.T.unsqueeze(0).unsqueeze(0).contiguous(), device=dev, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                del wqkv_host
+
+                o_in_cpu: list[torch.Tensor] = []
+                for xa in attn_in_cpu:
+                    xa_tt = ttnn.from_torch(xa.reshape(1, 1, seq_len, -1).contiguous(), device=dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    qkv_tt = ttnn.linear(xa_tt, wqkv_tt, compute_kernel_config=ck_hifi2)
+                    g_tt = ttnn.linear(xa_tt, wag_tt, compute_kernel_config=ck_hifi2)
+                    xa_tt.deallocate(True)
+                    q_t, k_t, v_t = split_qkv_heads_prefill(qkv_tt, attn_cfg)
+                    qkv_tt.deallocate(True)
+                    q_t = apply_per_head_norm(q_t, None, attn_cfg.rms_norm_eps, with_scale=False)
+                    k_t = apply_per_head_norm(k_t, None, attn_cfg.rms_norm_eps, with_scale=False)
+                    if attn_cfg.has_rope:
+                        q_t = apply_rope(q_t, cos, sin)
+                        k_t = apply_rope(k_t, cos, sin)
+                    sdpa_t = ttnn.transformer.scaled_dot_product_attention(
+                        q_t,
+                        k_t,
+                        v_t,
+                        is_causal=True,
+                        scale=attn_cfg.attention_scale,
+                        sliding_window_size=attn_cfg.sliding_window if attn_cfg.is_sliding else None,
+                    )
+                    for t in (q_t, k_t, v_t):
+                        t.deallocate(True)
+                    cat_t = concat_heads(sdpa_t, is_decode_mode=False)
+                    sdpa_t.deallocate(True)
+                    gated_t = ttnn.multiply(cat_t, g_tt, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
+                    cat_t.deallocate(True)
+                    g_tt.deallocate(True)
+                    o_in_cpu.append(ttnn.to_torch(gated_t)[0, 0].to(torch.bfloat16).contiguous())
+                    gated_t.deallocate(True)
+                wqkv_tt.deallocate(True)
+                wag_tt.deallocate(True)
+                del attn_in_cpu
+
+                if saved_dict is None:
+                    h_o = torch.zeros(o_in_cpu[0].shape[-1], o_in_cpu[0].shape[-1], dtype=torch.float64)
+                    n_tok = 0
+                    for xo in o_in_cpu:
+                        xof = xo.float()
+                        h_o += (xof.T @ xof).double()
+                        n_tok += len(xof)
+                    h_o = (h_o / max(n_tok, 1)).float()
+                    prep_o = gptq_prep_fast(h_o, act_order=True, damp=args.attn_damp)
+                    del h_o
+                    qo_bf16 = gptq_search_fast(state_dict[k_o].float(), prep_o, block=128, num_threads=args.threads).to(torch.bfloat16).contiguous()
+                    del prep_o
+                    attn_out_tensors[k_o] = qo_bf16
+
+                wo_tt = ttnn.from_torch(qo_bf16.T.unsqueeze(0).unsqueeze(0).contiguous(), device=dev, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                post_attn_cpu: list[torch.Tensor] = []
+                mlp_in_cpu: list[torch.Tensor] = []
+                for h_cpu, xo in zip(hiddens_cpu, o_in_cpu):
+                    h_tt = ttnn.from_torch(h_cpu, device=dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    xo_tt = ttnn.from_torch(xo.reshape(1, 1, seq_len, -1).contiguous(), device=dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    attn_out = ttnn.linear(xo_tt, wo_tt, compute_kernel_config=ck_hifi2)
+                    xo_tt.deallocate(True)
+                    attn_out = post_attn_ln.forward(attn_out)
+                    post_tt = ttnn.add(h_tt, attn_out)
+                    h_tt.deallocate(True)
+                    attn_out.deallocate(True)
+                    mlp_in_tt = pre_ffn_ln.forward(post_tt)
+                    post_attn_cpu.append(ttnn.to_torch(post_tt).to(torch.bfloat16).contiguous())
+                    mlp_in_cpu.append(ttnn.to_torch(mlp_in_tt)[0, 0].to(torch.bfloat16).contiguous())
+                    post_tt.deallocate(True)
+                    mlp_in_tt.deallocate(True)
+                wo_tt.deallocate(True)
+                del o_in_cpu
+                for t in (in_ln.weight, post_attn_ln.weight, pre_ffn_ln.weight):
+                    ttnn.deallocate(t)
+            else:
+                # Exact BF16 attention on p150a (create_kv_cache=False -> pure causal SDPA)
+                attn = MuseGlimmerAttention(
+                    dev,
+                    attn_cfg,
+                    substate(layer_state, "self_attn"),
+                    tensor_cache_path=None,
+                    max_seq_len=seq_len,
+                    create_kv_cache=False,
+                    weight_dtype=ttnn.bfloat16,
+                )
+                post_attn_cpu = []
+                mlp_in_cpu = []
+                for h_cpu in hiddens_cpu:
+                    h_tt = ttnn.from_torch(h_cpu, device=dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    normed = in_ln.forward(h_tt)
+                    attn_out = attn(normed, (cos, sin) if cos is not None else None, is_decode=False, kv_cache=None)
+                    normed.deallocate(True)
+                    attn_out = post_attn_ln.forward(attn_out)
+                    post_tt = ttnn.add(h_tt, attn_out)
+                    h_tt.deallocate(True)
+                    attn_out.deallocate(True)
+                    mlp_in_tt = pre_ffn_ln.forward(post_tt)
+                    post_attn_cpu.append(ttnn.to_torch(post_tt).to(torch.bfloat16).contiguous())
+                    mlp_in_cpu.append(ttnn.to_torch(mlp_in_tt)[0, 0].to(torch.bfloat16).contiguous())
+                    post_tt.deallocate(True)
+                    mlp_in_tt.deallocate(True)
+
+                for t in (attn.weights.wqkv, attn.weights.gate_proj, attn.weights.o_proj, attn.page_table, in_ln.weight, post_attn_ln.weight, pre_ffn_ln.weight):
+                    ttnn.deallocate(t)
+
+            if saved_dict is not None:
+                qg_bf16 = saved_dict[k_gate]
+                qu_bf16 = saved_dict[k_up]
+                qd_bf16 = saved_dict[k_down]
                 tag = "cached"
             else:
                 h_gu = torch.zeros(model_args.hidden_size, model_args.hidden_size, dtype=torch.float64)
@@ -840,7 +1137,8 @@ def main():
                 del wd_f, x_down_all
                 qd_bf16 = qd_f.to(torch.bfloat16).contiguous()
                 del qd_f
-                save_file({k_gate: qg_bf16, k_up: qu_bf16, k_down: qd_bf16}, str(fpath))
+                save_payload = {**attn_out_tensors, k_gate: qg_bf16, k_up: qu_bf16, k_down: qd_bf16}
+                save_file(save_payload, str(fpath))
 
                 # Advance hidden states using down_in_list + qd_bf16
                 wd_tt = ttnn.from_torch(qd_bf16.T.unsqueeze(0).unsqueeze(0).contiguous(), device=dev, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -858,8 +1156,10 @@ def main():
                 wd_tt.deallocate(True)
                 post_ffn_ln.weight.deallocate(True)
                 hiddens_cpu = new_hiddens
+                if layer_idx in tap_layer_set:
+                    tap_hiddens_cpu[layer_idx] = [t.clone() for t in hiddens_cpu]
                 print(
-                    f"[layer {layer_idx:02d}/{num_layers}] GPTQ done in {time.perf_counter()-t_layer:.2f}s "
+                    f"[layer {layer_idx:02d}/{num_layers}] {'ALL-BFP4' if args.quantize_attn else 'MLP-BFP4'} GPTQ done in {time.perf_counter()-t_layer:.2f}s "
                     f"(elapsed {(time.perf_counter()-t_all)/60:.1f}m)",
                     flush=True,
                 )
@@ -885,13 +1185,31 @@ def main():
             for t in (wg_tt, wu_tt, wd_tt, post_ffn_ln.weight):
                 t.deallocate(True)
             hiddens_cpu = new_hiddens
+            if layer_idx in tap_layer_set:
+                tap_hiddens_cpu[layer_idx] = [t.clone() for t in hiddens_cpu]
             print(f"[layer {layer_idx:02d}/{num_layers}] {tag} forwarded in {time.perf_counter()-t_layer:.2f}s", flush=True)
 
         if num_layers == model_args.num_hidden_layers:
-            write_hf_overlay_directory(args.model_path, args.out_dir, layer_files, num_layers)
+            write_hf_overlay_directory(
+                args.model_path,
+                args.out_dir,
+                layer_files,
+                num_layers,
+                quantize_attn=args.quantize_attn,
+            )
         print(f"ALL {num_layers} LAYERS BFP4-GPTQ COMPLETE in {(time.perf_counter()-t_all)/60:.1f}m -> {args.out_dir}", flush=True)
     finally:
         ttnn.close_mesh_device(dev)
+
+    if args.assistant_path and args.assistant_out_dir and len(tap_hiddens_cpu) == 5:
+        _quantize_dflash2_assistant(
+            args.assistant_path,
+            args.assistant_out_dir,
+            tap_hiddens_cpu,
+            damp=args.attn_damp,
+            down_groups=args.down_groups,
+            num_threads=args.threads,
+        )
 
 
 if __name__ == "__main__":

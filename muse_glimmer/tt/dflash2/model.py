@@ -1051,21 +1051,45 @@ class DFlash2Drafter:
         )
         return self.selector.select(scores, candidates, hp_host, anchor_id)
 
-    def fixed_append_forward(self, caches, aux_concat, write_idxs, *, cos_a=None, sin_a=None):
-        """Project and append accepted target taps into fixed caches."""
+    def select_draft_tree(
+        self,
+        topk_vals_tt,
+        topk_ids_tt,
+        hidden_proj_tt,
+        anchor_id: int,
+        *,
+        temp: float = 1.5,
+        tree_size: int = 32,
+    ) -> tuple[list[int], list[int], list[int]]:
+        """Read tiny top-k + hidden_proj buffers and build a 32-node speculative verification tree."""
+        rows = slice(1, self.config.block_size)
+        hp_host = ttnn.to_torch(hidden_proj_tt)[0, 0, rows]
+        vals_host = ttnn.to_torch(topk_vals_tt)[0, 0, rows]
+        ids_host = ttnn.to_torch(topk_ids_tt)[0, 0, rows]
+        scores, candidates = merge_chunked_topk(
+            vals_host,
+            ids_host,
+            self.topk_offsets,
+            vocab_size=self.config.vocab_size,
+            k=self.config.selector_top_k,
+        )
+        return self.selector.build_tree(scores, candidates, hp_host, anchor_id, temp=temp, tree_size=tree_size)
+
+    def fixed_append_forward(self, caches, aux_concat, write_idxs, *, cos_a=None, sin_a=None, block: int | None = None):
+        """Project and append accepted target taps into fixed caches (supports 16-row linear or 32-row tree)."""
         cfg = self.config
-        block = cfg.block_size
-        anchor_h = self._project_anchor_hidden(aux_concat, decode_rows=block)
+        n_rows = int(block) if block is not None else cfg.block_size
+        anchor_h = self._project_anchor_hidden(aux_concat, decode_rows=n_rows)
         q_sharded_mem = None
         use_batched_kv = isinstance(write_idxs, ttnn.Tensor)
         for layer, (k_cache, v_cache) in enumerate(caches):
             weights = self.weights.layers[layer]
-            kv = self._run_kv_proj(anchor_h, weights, decode_rows=block)
+            kv = self._run_kv_proj(anchor_h, weights, decode_rows=n_rows)
             kv_width = cfg.num_key_value_heads * cfg.head_dim
-            k = ttnn.slice(kv, [0, 0, 0, 0], [1, 1, block, kv_width])
-            v = ttnn.slice(kv, [0, 0, 0, kv_width], [1, 1, block, 2 * kv_width])
-            k = ttnn.reshape(k, (1, block, cfg.num_key_value_heads, cfg.head_dim))
-            v = ttnn.reshape(v, (1, block, cfg.num_key_value_heads, cfg.head_dim))
+            k = ttnn.slice(kv, [0, 0, 0, 0], [1, 1, n_rows, kv_width])
+            v = ttnn.slice(kv, [0, 0, 0, kv_width], [1, 1, n_rows, 2 * kv_width])
+            k = ttnn.reshape(k, (1, n_rows, cfg.num_key_value_heads, cfg.head_dim))
+            v = ttnn.reshape(v, (1, n_rows, cfg.num_key_value_heads, cfg.head_dim))
             k = apply_per_head_norm(k, weights.k_norm, cfg.rms_norm_eps, with_scale=True)
             k = ttnn.transpose(k, 1, 2)
             v = ttnn.transpose(v, 1, 2)
@@ -1073,7 +1097,7 @@ class DFlash2Drafter:
                 k = apply_rope(k, cos_a, sin_a)
             ttnn.deallocate(kv)
             if use_batched_kv:
-                fixed_kv_update(k_cache, v_cache, k, v, write_idxs, block=block)
+                fixed_kv_update(k_cache, v_cache, k, v, write_idxs, block=n_rows)
             else:
                 if q_sharded_mem is None:
                     q_sharded_mem = next(iter(self._q_sharded_mem_cache.values()))

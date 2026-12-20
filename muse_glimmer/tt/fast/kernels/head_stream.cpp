@@ -100,7 +100,7 @@ void kernel_main() {
     constexpr uint32_t gather_x = get_named_compile_time_arg_val("gather_x");
     constexpr uint32_t gather_y = get_named_compile_time_arg_val("gather_y");
     constexpr uint32_t ids_page = get_named_compile_time_arg_val("ids_page");
-    static_assert(!argmax || (rows <= 16 && !out_bf16));
+    static_assert(!argmax || (rows <= 32 && !out_bf16));
 
     constexpr uint32_t out_elem_bytes = out_bf16 ? 2 : 4;
     constexpr uint32_t out_row_bytes = 16 * out_elem_bytes;
@@ -181,8 +181,9 @@ void kernel_main() {
             if constexpr (argmax) {
                 const uint32_t n = c0 + 32 > valid ? (valid > c0 ? valid - c0 : 0) : 32;
                 for (uint32_t r = 0; r < rows; ++r) {
-                    volatile tt_l1_ptr uint32_t* p =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(t + r * out_row_bytes);
+                    const uint32_t rb =
+                        t + (r >= 16 ? 2 * out_face_bytes + (r - 16) * out_row_bytes : r * out_row_bytes);
+                    volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb);
                     uint32_t bk = best_key[r], bi = best_idx[r];
                     for (uint32_t c = 0; c < n; ++c) {
                         const uint32_t v = p[(c >> 4) * (out_face_bytes / 4) + (c & 15)];

@@ -30,10 +30,25 @@ def test_path_a_vs_path_b_greedy_exact_parity_and_api():
     prompt = "Explain why a paged KV cache reduces memory fragmentation in LLM inference in 3 short sentences."
     max_new_tokens = 96
 
+    attn_dtype = ttnn.bfloat4_b if os.getenv("MUSE_ATTENTION_DTYPE", "bfp8") == "bfp4" else ttnn.bfloat8_b
+    df_dtype = ttnn.bfloat4_b if os.getenv("MUSE_DFLASH_DTYPE", "bfp8") == "bfp4" else ttnn.bfloat8_b
+    use_tree = os.getenv("MUSE_TREE_VERIFY", "1") != "0"
+    trace_mode = os.getenv("MUSE_TRACE_MODE", "all")
+    trace_region = 128_000_000 if trace_mode != "none" else 0
+
     # 1) Path A: target-only
-    dev = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1))
+    dev = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), trace_region_size=trace_region)
     try:
-        eng_a = Engine(dev, str(TARGET_DIR), None, max_seq_len=4096, use_dflash=False)
+        eng_a = Engine(
+            dev,
+            str(TARGET_DIR),
+            None,
+            max_seq_len=4096,
+            use_dflash=False,
+            attention_dtype=attn_dtype,
+            kv_cache_dtype="k8v4",
+            trace_mode=trace_mode,
+        )
         res_a = eng_a.generate(prompt, max_new_tokens=max_new_tokens, reasoning_strength="low")
         print(
             f"\n[Path A target-only] tokens={len(res_a.token_ids)} prefill={res_a.prefill_tokens_per_second:.1f} tok/s "
@@ -44,10 +59,23 @@ def test_path_a_vs_path_b_greedy_exact_parity_and_api():
     finally:
         ttnn.close_mesh_device(dev)
 
-    # 2) Path B: target + DFlash2
-    dev = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1))
+    # 2) Path B: target + DFlash2 (with 32-row Tree Verify when MUSE_TREE_VERIFY=1)
+    dev = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), trace_region_size=trace_region)
     try:
-        eng_b = Engine(dev, str(TARGET_DIR), str(ASSISTANT_DIR), max_seq_len=4096, use_dflash=True)
+        eng_b = Engine(
+            dev,
+            str(TARGET_DIR),
+            str(ASSISTANT_DIR),
+            max_seq_len=4096,
+            use_dflash=True,
+            attention_dtype=attn_dtype,
+            dflash_mlp_dtype=ttnn.bfloat4_b,
+            dflash_attention_dtype=df_dtype,
+            dflash_fc_dtype=df_dtype,
+            kv_cache_dtype="k8v4",
+            tree_verify=use_tree,
+            trace_mode=trace_mode,
+        )
         res_b = eng_b.generate(prompt, max_new_tokens=max_new_tokens, reasoning_strength="low")
         mean_acc = sum(res_b.accepted_drafts) / max(1, len(res_b.accepted_drafts))
         print(
@@ -77,7 +105,7 @@ def test_path_a_vs_path_b_greedy_exact_parity_and_api():
             "/v1/chat/completions",
             json={
                 "messages": [{"role": "user", "content": "What is 17 * 23? Reply with just the number."}],
-                "max_tokens": 64,
+                "max_tokens": 128,
                 "reasoning_effort": "low",
             },
         )
@@ -92,7 +120,7 @@ def test_path_a_vs_path_b_greedy_exact_parity_and_api():
             "/v1/chat/completions",
             json={
                 "messages": [{"role": "user", "content": "Count from 1 to 5 separated by commas."}],
-                "max_tokens": 48,
+                "max_tokens": 96,
                 "reasoning_effort": "low",
                 "stream": True,
                 "stream_options": {"include_usage": True},
@@ -122,7 +150,7 @@ def test_path_a_vs_path_b_greedy_exact_parity_and_api():
                         },
                     }
                 ],
-                "max_tokens": 96,
+                "max_tokens": 128,
                 "reasoning_effort": "low",
             },
         )

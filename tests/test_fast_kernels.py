@@ -899,3 +899,227 @@ def test_lora_gguf_rank1_merge(tmp_path):
         assert torch.allclose(got_e, exp_e, atol=1e-2, rtol=1e-2)
     finally:
         sd.close()
+
+
+def test_tree_selector_and_accept_cpu():
+    """Verify 32-node tree construction preserves greedy primary chain and accepts alternate branches."""
+    from muse_glimmer.tt.dflash2.selector import HostCandidateSelector, accept_tree
+
+    torch.manual_seed(91)
+    vocab, rank, L, K = 64, 16, 15, 16
+    sel = HostCandidateSelector(torch.randn(vocab, rank) * 0.2, torch.randn(vocab, rank) * 0.2)
+    scores = torch.randn(L, K)
+    candidates = torch.stack([torch.randperm(vocab)[:K] for _ in range(L)], dim=0)
+    hp = torch.randn(L, rank) * 0.5
+    anchor = 7
+
+    linear_drafts = sel.select(scores, candidates, hp, anchor)
+    tree = sel.build_tree(scores, candidates, hp, anchor, temp=1.5, tree_size=32)
+    y, parent, depth = tree
+    assert len(y) == 32 and len(parent) == 32 and len(depth) == 32
+    assert y[0] == anchor and parent[0] == -1 and depth[0] == 0
+    assert y[1:16] == linear_drafts, "Primary chain nodes 1..15 must match greedy HostCandidateSelector.select()"
+    assert depth[:16] == list(range(16))
+    assert all(0 <= parent[i] < i and depth[i] == depth[parent[i]] + 1 <= 15 for i in range(1, 32))
+
+    # Pick an alternate node b >= 16 and verify accept_tree walks the exact ancestor chain through b
+    alt_node = 16
+    chain = []
+    cur = alt_node
+    while cur != 0:
+        chain.append(cur)
+        cur = parent[cur]
+    chain.reverse()
+    pred = [0] * 32
+    prev_n = 0
+    for n in chain:
+        pred[prev_n] = y[n]
+        prev_n = n
+    bonus_tok = 63
+    pred[alt_node] = bonus_tok
+
+    emitted, visited = accept_tree(tree, pred, limit=16, eos=())
+    assert visited == [0] + chain
+    assert emitted == [y[n] for n in chain] + [bonus_tok]
+
+
+@pytest.mark.parametrize(
+    "has_rope,kv_dtypes,ring_pages",
+    [
+        (True, (ttnn.bfloat16, ttnn.bfloat16), 4),
+        (False, (ttnn.bfloat8_b, ttnn.bfloat4_b), 0),
+    ],
+)
+def test_fast_attn_prep_kv_linear_and_tree(mesh_device, has_rope, kv_dtypes, ring_pages):
+    """Verify single-dispatch FastAttnPrepKvOp across BF16 SWA ring and k8v4 global in linear + 32-row tree modes."""
+    from muse_glimmer.tt.fast import FastAttnPrepKvOp
+
+    torch.manual_seed(101 if has_rope else 102)
+    hq, hkv, hd, eps = 32, 2, 128, 1e-5
+    qkv_dim = (hq + 2 * hkv) * hd
+    gate_dim = hq * hd
+    data_pages = ring_pages if ring_pages > 0 else 4
+    total_pages = data_pages + 32
+    scratch_base = data_pages
+
+    qg_host = torch.randn(1, 1, 32, qkv_dim + gate_dim, dtype=torch.bfloat16) * 0.4
+    angles = torch.randn(1, 1, 32, hd, dtype=torch.float32) * 0.5
+    cos_host = torch.cos(angles).to(torch.bfloat16)
+    sin_host = torch.sin(angles).to(torch.bfloat16)
+
+    qg_tt = ttnn.from_torch(qg_host, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    cos_tt = ttnn.from_torch(cos_host, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    sin_tt = ttnn.from_torch(sin_host, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    k_dt, v_dt = kv_dtypes
+    k_cache = ttnn.from_torch(torch.zeros(total_pages, hkv, 64, hd, dtype=torch.bfloat16), device=mesh_device, dtype=k_dt, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    v_cache = ttnn.from_torch(torch.zeros(total_pages, hkv, 64, hd, dtype=torch.bfloat16), device=mesh_device, dtype=v_dt, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    # Pre-seed canonical page 0 with sentinel values to verify snapshot/preservation of prefix < start
+    seed_k = torch.randn(1, hkv, 64, hd, dtype=torch.bfloat16) * 0.3
+    seed_v = torch.randn(1, hkv, 64, hd, dtype=torch.bfloat16) * 0.3
+    pt0 = ttnn.from_torch(torch.tensor([[0]], dtype=torch.int32), device=mesh_device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    sk_tt = ttnn.from_torch(seed_k, device=mesh_device, dtype=k_dt, layout=ttnn.TILE_LAYOUT)
+    sv_tt = ttnn.from_torch(seed_v, device=mesh_device, dtype=v_dt, layout=ttnn.TILE_LAYOUT)
+    ttnn.experimental.paged_fill_cache(k_cache, sk_tt, pt0, batch_idx=0)
+    ttnn.experimental.paged_fill_cache(v_cache, sv_tt, pt0, batch_idx=0)
+    ttnn.deallocate(pt0)
+    ttnn.deallocate(sk_tt)
+    ttnn.deallocate(sv_tt)
+
+    op = FastAttnPrepKvOp(
+        mesh_device,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim=hd,
+        eps=eps,
+        has_rope=has_rope,
+        ring_pages=ring_pages,
+        scratch_base=scratch_base,
+    )
+
+    # Reference Q, K, V in FP32
+    def rms(x):
+        xf = x.float()
+        return xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
+
+    def rope(x, c, s):
+        h = x.shape[-1] // 2
+        x1, x2 = x[..., :h], x[..., h:]
+        rot = torch.cat([-x2, x1], dim=-1)
+        return x * c.float() + rot * s.float()
+
+    q_ref = rms(qg_host[0, 0, :, : hq * hd].reshape(32, hq, hd).transpose(0, 1))
+    k_ref = rms(qg_host[0, 0, :, hq * hd : (hq + hkv) * hd].reshape(32, hkv, hd).transpose(0, 1))
+    v_ref = qg_host[0, 0, :, (hq + hkv) * hd : qkv_dim].reshape(32, hkv, hd).transpose(0, 1).float()
+    if has_rope:
+        q_ref = rope(q_ref, cos_host[0, 0].unsqueeze(0), sin_host[0, 0].unsqueeze(0))
+        k_ref = rope(k_ref, cos_host[0, 0].unsqueeze(0), sin_host[0, 0].unsqueeze(0))
+    q_ref_perm = q_ref.transpose(0, 1)  # [32, hq, hd]
+
+    # 1. Tree mode across page boundary (start=58: crosses page 0 -> page 1!)
+    start = 58
+    depth = list(range(16)) + [1, 2, 3, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    parent = [-1] + list(range(15)) + [0, 16, 17, 1, 19, 20, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    meta_vals = [start, 0, 0] + depth + [0] + parent[1:] + [0] * 29
+    meta_tt = ttnn.from_torch(torch.tensor([meta_vals], dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    q_out = op(qg_tt, k_cache, v_cache, meta_tt, cos_tt if has_rope else None, sin_tt if has_rope else None, real_p=32, tree_mode=1)
+    q_got = ttnn.to_torch(q_out)[0].float()
+    ok_q, pcc_q = comp_pcc(q_ref_perm, q_got, 0.999)
+    assert ok_q, f"FastAttnPrepKvOp Q PCC={pcc_q:.6f}"
+
+    kc_host = ttnn.to_torch(k_cache).float()
+    vc_host = ttnn.to_torch(v_cache).float()
+    k_tol = 0.999 if k_dt == ttnn.bfloat16 else 0.995
+    v_tol = 0.999 if v_dt == ttnn.bfloat16 else 0.96
+
+    # Check canonical prefix rows 0..57 preserved and main chain rows 58..73 (pages 0 & 1) match k_ref/v_ref[0..15]
+    ok_pre, pcc_pre = comp_pcc(seed_k[0, :, :58].float(), kc_host[0, :, :58], k_tol)
+    assert ok_pre, f"Canonical prefix corrupted PCC={pcc_pre:.6f}"
+    got_main_k = torch.cat([kc_host[0, :, 58:64], kc_host[1, :, 0:10]], dim=1)
+    got_main_v = torch.cat([vc_host[0, :, 58:64], vc_host[1, :, 0:10]], dim=1)
+    assert comp_pcc(k_ref[:, :16], got_main_k, k_tol)[0], "Main chain K mismatch"
+    assert comp_pcc(v_ref[:, :16], got_main_v, v_tol)[0], "Main chain V mismatch"
+
+    # Check alternate branch b=22 (depth=5, parent=4 -> chain [0,1,2,3,4,22] crossing page 0->1? No, 58+5=63)
+    # and b=31 (depth=14, parent=13 -> chain [0..13, 31], crosses into scratch page 1 at pos 72!)
+    for b, chain in [(18, [0, 16, 17, 18]), (31, list(range(14)) + [31])]:
+        sp = scratch_base + 2 * (b - 16)
+        combined_k = torch.cat([kc_host[sp], kc_host[sp + 1]], dim=1)
+        combined_v = torch.cat([vc_host[sp], vc_host[sp + 1]], dim=1)
+        assert comp_pcc(seed_k[0, :, :58].float(), combined_k[:, :58], k_tol)[0], f"Branch {b} prefix mismatch"
+        exp_k = k_ref[:, chain]
+        exp_v = v_ref[:, chain]
+        got_k = combined_k[:, start : start + len(chain)]
+        got_v = combined_v[:, start : start + len(chain)]
+        assert comp_pcc(exp_k, got_k, k_tol)[0], f"Branch {b} K mismatch"
+        assert comp_pcc(exp_v, got_v, v_tol)[0], f"Branch {b} V mismatch"
+
+    # 2. Promote winning alternate branch b=31 into canonical pages 0 & 1 via promote_winner (tree_mode=2)
+    promo_meta = [start + 15, start, 31] + [0] * 93
+    promo_tt = ttnn.from_torch(torch.tensor([promo_meta], dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    op.promote_winner(k_cache, v_cache, promo_tt)
+    kc_after = ttnn.to_torch(k_cache).float()
+    got_promo_k = torch.cat([kc_after[0, :, 58:64], kc_after[1, :, 0:9]], dim=1)
+    assert comp_pcc(k_ref[:, list(range(14)) + [31]], got_promo_k, k_tol)[0], "promote_winner canonical K mismatch"
+
+    for t in (qg_tt, cos_tt, sin_tt, k_cache, v_cache, meta_tt, promo_tt, q_out):
+        ttnn.deallocate(t)
+
+
+def test_fast_head_argmax_32_rows(mesh_device):
+    """Verify FastHead.argmax_only handles all 32 rows (specifically faces 2 & 3 rows 16..31)."""
+    from muse_glimmer.tt.fast import FastHead, choose_head_preset, head_weight_torch
+
+    torch.manual_seed(111)
+    h_dim, vocab = 512, 1024
+    x_host = torch.randn(1, 1, 32, h_dim, dtype=torch.bfloat16) * 0.5
+    w_host = torch.randn(vocab, h_dim, dtype=torch.bfloat16) * 0.2
+    preset = choose_head_preset(h_dim, vocab, ttnn.bfloat8_b)
+    w_stream = head_weight_torch(w_host, preset)
+    w_tt = ttnn.from_torch(w_stream, device=mesh_device, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    x_tt = ttnn.from_torch(x_host, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ids_tt = ttnn.from_torch(torch.zeros(1, 1, 1, 32, dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    head = FastHead(mesh_device, w_tt, preset, vocab_size=vocab, output_multiplier=1.0, logit_softcap=30.0)
+    head.argmax_only(x_tt, ids_tt, rows=32)
+    got_ids = ttnn.to_torch(ids_tt).reshape(-1)[:32].to(torch.int64)
+    ref_logits = 30.0 * torch.tanh((x_host[0, 0].float() @ w_host.float().T) / 30.0)
+    ref_ids = ref_logits.argmax(dim=-1)
+    matches = int((got_ids == ref_ids).sum().item())
+    assert matches >= 30, f"FastHead 32-row argmax matched only {matches}/32 (rows 16..31={int((got_ids[16:] == ref_ids[16:]).sum().item())}/16)"
+    for t in (w_tt, x_tt, ids_tt):
+        ttnn.deallocate(t)
+
+
+def test_prefill_glu_mlp_parity(mesh_device):
+    """Verify fused 2D multicast prefill_glu_mlp matches stock linear + SwiGLU on BFP4 weights."""
+    from muse_glimmer.tt.fast import prefill_glu_mlp
+
+    torch.manual_seed(123)
+    M, K, N = 512, 512, 1024
+    x_host = torch.randn(1, 1, M, K, dtype=torch.bfloat16) * 0.2
+    wg_host = torch.randn(1, 1, K, N, dtype=torch.bfloat16) * 0.1
+    wu_host = torch.randn(1, 1, K, N, dtype=torch.bfloat16) * 0.1
+    x_tt = ttnn.from_torch(x_host, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    wg_tt = ttnn.from_torch(wg_host, device=mesh_device, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    wu_tt = ttnn.from_torch(wu_host, device=mesh_device, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    fused_tt = prefill_glu_mlp(x_tt, wg_tt, wu_tt, math_fidelity=ttnn.MathFidelity.LoFi, mode="exact")
+    assert fused_tt is not None, "prefill_glu_mlp returned None for valid shape"
+    ck = ttnn.init_device_compute_kernel_config(
+        mesh_device.arch(),
+        math_fidelity=ttnn.MathFidelity.LoFi,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
+    g_tt = ttnn.linear(x_tt, wg_tt, compute_kernel_config=ck)
+    u_tt = ttnn.linear(x_tt, wu_tt, compute_kernel_config=ck)
+    ref_tt = ttnn.multiply(g_tt, u_tt, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
+
+    ok, pcc = comp_pcc(ttnn.to_torch(ref_tt).float(), ttnn.to_torch(fused_tt).float(), 0.999)
+    assert ok, f"prefill_glu_mlp PCC={pcc:.6f}"
+    for t in (x_tt, wg_tt, wu_tt, fused_tt, g_tt, u_tt, ref_tt):
+        ttnn.deallocate(t)
