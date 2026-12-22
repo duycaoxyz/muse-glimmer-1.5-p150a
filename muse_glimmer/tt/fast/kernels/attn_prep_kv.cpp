@@ -53,6 +53,8 @@ constexpr uint32_t ring_pages = get_named_compile_time_arg_val("ring_pages");
 constexpr uint32_t scratch_base = get_named_compile_time_arg_val("scratch_base");
 constexpr uint32_t tree_mode = get_named_compile_time_arg_val("tree_mode");          // 0=linear, 1=tree, 2=promote_only
 constexpr uint32_t tree_parallel = get_named_compile_time_arg_val("tree_parallel");  // 1=100-core branch fanout
+constexpr uint32_t q_head_major = get_named_compile_time_arg_val("q_head_major");    // 1=[1,H,32,D] contiguous
+constexpr uint32_t emit_cand_kv = get_named_compile_time_arg_val("emit_cand_kv");    // 1=also write k_cand/v_cand
 
 constexpr uint32_t cb_in = 0;          // [wt]   BF16: head input tiles from qg
 constexpr uint32_t cb_cos = 1;         // [wt]   BF16: cos tiles
@@ -604,26 +606,36 @@ void kernel_main() {
     constexpr auto kc_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto vc_args = TensorAccessorArgs<kc_args.next_compile_time_args_offset()>();
     constexpr auto meta_args = TensorAccessorArgs<vc_args.next_compile_time_args_offset()>();
+    constexpr auto kcand_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
+    constexpr auto vcand_args = TensorAccessorArgs<kcand_args.next_compile_time_args_offset()>();
     const auto q_acc = TensorAccessor(q_args, get_common_arg_val<uint32_t>(3));
     const auto kc_acc = TensorAccessor(kc_args, get_common_arg_val<uint32_t>(4));
     const auto vc_acc = TensorAccessor(vc_args, get_common_arg_val<uint32_t>(5));
     const auto meta_acc = TensorAccessor(meta_args, get_common_arg_val<uint32_t>(6));
+    const auto kcand_acc = TensorAccessor(kcand_args, get_common_arg_val<uint32_t>(7));
+    const auto vcand_acc = TensorAccessor(vcand_args, get_common_arg_val<uint32_t>(8));
 
     if (is_q) {
         cb_wait_front(cb_out_q, wt);
         const uint32_t out_ptr = get_read_ptr(cb_out_q);
-        const uint32_t dst_face_y = local_h / 16u;
-        const uint32_t dst_line = local_h % 16u;
-        for (uint32_t p = 0; p < real_p; ++p) {
-            const uint32_t src_face_y = p / 16u;
-            const uint32_t src_line = p % 16u;
+        if constexpr (q_head_major != 0) {
             for (uint32_t w = 0; w < wt; ++w) {
-                const uint32_t dst_tile = p * wt + w;
-                const uint32_t tile_base = out_ptr + w * 2048u;
-                for (uint32_t fx = 0; fx < 2u; ++fx) {
-                    const uint32_t src_off = (src_face_y * 2u + fx) * 512u + src_line * 32u;
-                    const uint32_t dst_off = (dst_face_y * 2u + fx) * 512u + dst_line * 32u;
-                    noc_async_write(tile_base + src_off, q_acc.get_noc_addr(dst_tile, dst_off), 32u);
+                noc_async_write_page(local_h * wt + w, q_acc, out_ptr + w * 2048u);
+            }
+        } else {
+            const uint32_t dst_face_y = local_h / 16u;
+            const uint32_t dst_line = local_h % 16u;
+            for (uint32_t p = 0; p < real_p; ++p) {
+                const uint32_t src_face_y = p / 16u;
+                const uint32_t src_line = p % 16u;
+                for (uint32_t w = 0; w < wt; ++w) {
+                    const uint32_t dst_tile = p * wt + w;
+                    const uint32_t tile_base = out_ptr + w * 2048u;
+                    for (uint32_t fx = 0; fx < 2u; ++fx) {
+                        const uint32_t src_off = (src_face_y * 2u + fx) * 512u + src_line * 32u;
+                        const uint32_t dst_off = (dst_face_y * 2u + fx) * 512u + dst_line * 32u;
+                        noc_async_write(tile_base + src_off, q_acc.get_noc_addr(dst_tile, dst_off), 32u);
+                    }
                 }
             }
         }
@@ -631,11 +643,27 @@ void kernel_main() {
         cb_pop_front(cb_out_q, wt);
     } else if (is_k) {
         cb_wait_front(cb_out_k, wt);
-        update_kv_cache<k_fmt>(kc_acc, meta_acc, get_read_ptr(cb_out_k), local_h, scratch_slot_stride);
+        const uint32_t k_ptr = get_read_ptr(cb_out_k);
+        if constexpr (emit_cand_kv != 0) {
+            constexpr uint32_t tb = fmt_tile_bytes(k_fmt);
+            for (uint32_t w = 0; w < wt; ++w) {
+                noc_async_write_page(local_h * wt + w, kcand_acc, k_ptr + w * tb);
+            }
+            noc_async_write_barrier();
+        }
+        update_kv_cache<k_fmt>(kc_acc, meta_acc, k_ptr, local_h, scratch_slot_stride);
         cb_pop_front(cb_out_k, wt);
     } else {
         cb_wait_front(cb_out_v, wt);
-        update_kv_cache<v_fmt>(vc_acc, meta_acc, get_read_ptr(cb_out_v), local_h, scratch_slot_stride);
+        const uint32_t v_ptr = get_read_ptr(cb_out_v);
+        if constexpr (emit_cand_kv != 0) {
+            constexpr uint32_t tb = fmt_tile_bytes(v_fmt);
+            for (uint32_t w = 0; w < wt; ++w) {
+                noc_async_write_page(local_h * wt + w, vcand_acc, v_ptr + w * tb);
+            }
+            noc_async_write_barrier();
+        }
+        update_kv_cache<v_fmt>(vc_acc, meta_acc, v_ptr, local_h, scratch_slot_stride);
         cb_pop_front(cb_out_v, wt);
     }
 

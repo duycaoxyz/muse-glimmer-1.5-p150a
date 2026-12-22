@@ -1,39 +1,37 @@
 # Muse-Glimmer-1.5-30B-Uncensored + Native DFlash2 on a Single Tenstorrent Blackhole p150a
 
-Standalone, single-device TTNN port of `Muse-Glimmer-1.5-30B` (v9 Uncensored built on `OBLITERATUS/Muse-Glimmer-1.5-30B-OBLITERATED`) and its matched 5-layer DFlash2 speculative drafter for one Tenstorrent Blackhole `p150a` (32 GB GDDR6).
+Standalone, single-device TTNN port of `Muse-Glimmer-1.5-30B` (v10 Uncensored built on `dealignai/Muse-Glimmer-1.5-30B-UNCENSORED-BF16`) and its matched 5-layer DFlash2 speculative drafter for one Tenstorrent Blackhole `p150a` (32 GB GDDR6).
 
-- **Pre-built standalone uncensored bundle (weights + `.tensorbin` caches, ~22.1 GiB, 535 files):** [duycaoxyz/Muse-Glimmer-1.5-30B-Uncensored-p150a](https://huggingface.co/duycaoxyz/Muse-Glimmer-1.5-30B-Uncensored-p150a)
+- **Pre-built standalone uncensored bundle (weights + `.tensorbin` caches, ~22 GiB):** [duycaoxyz/Muse-Glimmer-1.5-30B-Uncensored-p150a](https://huggingface.co/duycaoxyz/Muse-Glimmer-1.5-30B-Uncensored-p150a)
 - **Deprecated censored bundle:** [duycaoxyz/Muse-Glimmer-1.5-30B-p150a](https://huggingface.co/duycaoxyz/Muse-Glimmer-1.5-30B-p150a) (superseded by the uncensored release above)
 
-This package installs directly on top of the PyPI `ttnn==0.84.0` wheel with no `tt-metal` source checkout or C++ build tree required. It ships custom DRAM-streaming decode kernels with cooperative L1 activation ring gather (`x_coop`), 48-core 2-level fused Residual+RMSNorm, in-kernel SWAR top-16 LM head (`FastHead.topk16`), single-dispatch fused DFlash2 attention prep + non-causal `KC=4` FlashAttention (`FastDFlashAttnPrepKvOp` + `FastDFlashSdpaOp`), BF16-accumulator direct-stream `prefill_glu_mlp` (zero unstream copy), 100-core L1-to-L1 fused target attention prep + paged/ring/tree/batched KV writer (`FastAttnPrepKvOp`), 64-core `FastConcatGateOp`, 104-core `FastDynamicConvOp`, sequential 52-layer All-`BFP4` GPTQ + `BFP4-GPTQ` LM head + exact masked-block DFlash2 calibration, multi-slot batched decode benchmarking (`B = 1..32`), pure-Python GGUF LoRA loading (`--lora-gguf`), an OpenAI-compatible HTTP server, an interactive CLI client, parity tests, and a reproducible benchmark suite.
+This package installs directly on top of the PyPI `ttnn==0.84.0` wheel with no `tt-metal` source checkout or C++ build tree required. It ships custom DRAM-streaming decode kernels with cooperative L1 activation ring gather (`x_coop`), 96-core 3-way Split-KV shared-KV FlashGQA + fused Sigmoid Gate (`FastVerifySdpaGateOp`), 48-core 2-level fused Residual+RMSNorm, in-kernel SWAR top-16 LM head (`FastHead.topk16`), single-dispatch fused DFlash2 attention prep + non-causal `KC=4` FlashAttention (`FastDFlashAttnPrepKvOp` + `FastDFlashSdpaOp`), BF16-accumulator direct-stream `prefill_glu_mlp`, 100-core L1-to-L1 fused target attention prep + paged/ring/tree/batched KV writer (`FastAttnPrepKvOp`), native `1M` (`1,048,576`) context via `BFP4` global KV (`--kv-cache-dtype bfp4`, auto `> 512K`), sequential 52-layer All-`BFP4` GPTQ + `BFP4-GPTQ` LM head + exact masked-block DFlash2 calibration, multi-slot batched decode benchmarking (`B = 1..32`), pure-Python GGUF LoRA loading (`--lora-gguf`), an OpenAI-compatible HTTP server, an interactive CLI client, parity tests, and a reproducible benchmark suite.
 
-## Highlights (v9 Uncensored)
+## Highlights (v10 Uncensored)
 
-- **Cooperative L1 Activation Gather (`x_coop`) & East-of-DRAM Placement (`StreamDecodeMatmul`):** Cooperative 1.0x DRAM read of input `x` across workers with dual-NoC ring L1 gather and `east_of_dram=True` fixes Blackhole `11x10` harvested-grid Bank `4..7` anchor placement. Cuts the 4 verify matmuls across 52 layers from `35.50 ms` to **`33.11 ms`** (`-2.39 ms`), pushing `mlp_gate_up` to **`461.6 GB/s`** (`323.9 us`) and `mlp_down` to **`393.8 GB/s`** (`189.9 us`).
-- **48-Core 2-Level Fused `FastRMSNormOp`:** Scales bank-striped Residual+RMSNorm from 8 cores to 48 cores (`cpb=6`) with fixed 4-tile streaming CBs and optional online `H_32` Walsh-Hadamard support. Cuts traced latency from `22.20 us` to **`13.79 us`** (`1.43 ms` x104, `-0.87 ms` per verify pass).
-- **In-Kernel `FastHead.topk16` & Fused DFlash2 Attention (`FastDFlashAttnPrepKvOp` + `FastDFlashSdpaOp`):** Emits exact descending BF16 top-16 candidates directly from BRISC L1 with zero `12.94 MB` logit DRAM write and zero `device_chunked_topk`, cutting both draft and `--lm-head-cpu-rescore` verify heads by **`-1.02 ms`** (`2.999 ms` `BFP8`, `1.683 ms` `BFP4`). Fused DFlash2 attention prep (`15.03 us`) and `KC=4` non-causal FlashAttention (`10.8-27.6 us` short ctx, `139.8 us` at `2048` ctx) replace stock KV slices and mask repeats across all 5 drafter layers, bringing steady-state `Tree32` cycle time down to **`54.4-56.7 ms`** (`-57.1%` vs v1).
-- **Direct-Stream BF16-Acc `prefill_glu_mlp` (Default On):** Reads `gate_up_stream` directly from DRAM banks (`W_LAYOUT == 2`) with BF16 accumulation (`SH*SW <= 8`), streaming 8-tile `cb_h`, and `11x10` transposed multicast (`3.100 ms/layer`, `-63.2 ms` per 2048-token chunk vs v8). Lifts warm 16K prefill to **`3,334.0 tok/s`** and 64K prefill to **`2,871.0 tok/s`**.
-- **Balanced 16K Multi-Domain BFP4-GPTQ + Standalone `BFP4-GPTQ` LM Head + Exact Masked-Block DFlash2:** Re-quantized `OBLITERATUS/Muse-Glimmer-1.5-30B-OBLITERATED` on `16,384` balanced tokens (`35%` WikiText-2 prose, `35%` UltraChat SFT dialogue, `30%` Python/C++/Rust/SQL code) using out-of-sample-tuned regularization (`down_groups=2, down_damp=0.25, damp=0.15, attn_damp=0.20, o_damp=0.12`, `+0.83 dB` prose / `+1.22 dB` code on `down_proj`), standalone `lm_head-bfp4-gptq.safetensors` (leaving BF16 `lm_head.weight` untouched for `--lm-head-dtype bfp8` and `--lm-head-cpu-rescore`), and exact 5-layer masked-block DFlash2 forward calibration (`496` sliding windows with real `mask_token_id` embeddings, `attention_conv`, `mlp_conv`, and cross-attention). Preserves **`98.99%`** mean abliteration delta across `L08..L51` `o_proj`/`down_proj` (`98.91-99.07%`).
-- **Multi-Slot Batched Decode Verified on Silicon (`B = 1..32`, `scripts/bench_concurrency.py`):** Added `FastAttnPrepKvOp` `tree_mode=3` multi-slot physical-page KV scatter across `BF16`, `BFP8`, and `k8v4`. Proved **`48/48` exact token parity** for `B=6` simultaneous heterogeneous-length prompts (`32`/`64` tokens) vs isolated `B=1` runs, scaling to **`743.9 tok/s`** device (`717.9 tok/s` e2e) at `B=32, ctx=256`, **`616.5 tok/s`** at `B=32, ctx=4K`, **`269.4 tok/s`** at `B=16, ctx=16K`, and **`56.7 tok/s`** at `B=6, ctx=64K` (`393,216` live KV tokens on one 32 GB card).
+- **96-Core 3-Way Split-KV Shared-KV FlashGQA + Fused Sigmoid Gate (`FastVerifySdpaGateOp`):** Replaces stock `paged_scaled_dot_product_attention_decode` (which re-read prefix KV `16-32x` per block) and eliminates `FastConcatGateOp` (`52` dispatches) on `Linear16` and `Tree32` verification. Splits prefix KV across 3 worker cores per Q head (`96` cores) with exact FP32 on-chip L1 `(O, m, l)` reduction and fuses `o * sigmoid(gate)`. Cuts 16K global verify attention `4.7x` (`5.36 ms` vs `25.2 ms`) and 64K global verify attention `3.3x` (`19.56 ms` vs `63.6 ms`), keeping `Tree32` active all the way to `64K` (`--tree-max-context 0`) and pushing 64K decode from `29.67 tok/s` to **`52.27 tok/s`** (`+76.2%` vs v9!).
+- **Clean `dealignai/Muse-Glimmer-1.5-30B-UNCENSORED-BF16` Base (Fixes Tool-Calling Defect & Lifts Acceptance):** Switching from `OBLITERATUS` to `dealignai` eliminates the bare `<|start|>assistant<|message|>` marker defect (`0/16` bare markers vs `16/16` on `OBLITERATUS`), reaches **`16/16` (`12/12` single, `4/4` parallel)** on the ATEM tool-calling suite, and lifts DFlash2 acceptance across every workload (`2.11/15` code, `1.93/15` prose, `3.65/15` 16K, `4.25/15` 64K), pushing short code to **`57.66 tok/s`** (`+26.3%` vs v9) and short prose to **`45.13 tok/s`** (`+8.5%` vs v9).
+- **Native `1M` (`1,048,576`) Context on One 32 GB `p150a` (`--kv-cache-dtype bfp4`):** Adds `BFP4` global KV (`BFP8` SWA ring + `BFP4` global, auto-enabled above `512K` in `--kv-cache-dtype auto`). Verified live on silicon: loads in **`36.05 s`** with All-`BFP4` target + DFlash2 + `Tree32` + Metal traces and decodes at **`47.72 tok/s`** (`2.15/15` acceptance).
+- **Retains All v9 Core Kernels & Multi-Slot Continuous Batching (`B = 1..32`):** Keeps `x_coop` `StreamDecodeMatmul` (`461.6 GB/s` `mlp_gate_up`), 48-core `FastRMSNormOp` (`13.79 us`), in-kernel `FastHead.topk16` (`1.683 ms` `BFP4`), fused DFlash2 attention, direct-stream `prefill_glu_mlp` (`2,689-2,842 tok/s` warm 16K/64K prefill), and `tree_mode=3` multi-slot batching (`48/48` exact parity, **`743.7 tok/s`** at `B=32, ctx=256`, **`616.6 tok/s`** at `B=32, ctx=4K`, **`269.4 tok/s`** at `B=16, ctx=16K`).
 
 ## Measured Benchmarks (1x Blackhole p150a, 32 GB)
 
-Measured on one `p150a` (TB5/USB4, firmware `19.17.1.0`, `tt-kmd 2.13.1`, PyPI `ttnn 0.84.0`, greedy decoding, `reasoning_effort="low"`, `--trace-mode all`, `stream_decode=True`, `--kv-cache-dtype auto`, `--tree-verify --tree-temp 0.7`, `PREFILL_CHUNK_SIZE=2048`).
+Measured on one `p150a` (TB5/USB4, firmware `19.17.1.0`, `tt-kmd 2.13.1`, PyPI `ttnn 0.84.0`, greedy decoding, `reasoning_effort="low"`, `--trace-mode all`, `stream_decode=True`, `--kv-cache-dtype auto`, `--tree-verify --tree-temp 0.7 --tree-max-context 0`, `PREFILL_CHUNK_SIZE=2048`).
 
-### Single-User Decode & Prefill Throughput (v1 -> v7 -> v8 -> v9)
+### Single-User Decode & Prefill Throughput (v1 -> v8 -> v9 -> v10)
 
-| Workload | Prompt / Out | Path A Target-Only (v1 / v8 / **v9**) | v8 `OBLITERATUS` All-`BFP4` (`BFP8` / `BFP4*`) | **v9** `OBLITERATUS` All-`BFP4` (`BFP8` head) | **v9** `OBLITERATUS` All-`BFP4` (`BFP4-GPTQ*`) | v9 Gain vs v1 / v8 |
-|---|---:|---:|---:|---:|---:|---:|
-| Path A Target-Only (`--no-dflash`) | 168 / 256 | 10.73 / 24.36 / **25.16-25.33 tok/s** | 24.36 tok/s | **25.16-25.33 tok/s** | **26.91 tok/s** (dev BFP4) | **2.36x** / **+4.0%** |
-| Structured code (`short_code_256`) | 168 / 256 | **25.16 tok/s** | 41.49 / 40.60 tok/s | **45.24 tok/s** (`1.55/15`) | **45.66\* tok/s** (`4K`, `44.50*` 64K) | **2.20x** / **+12.5%** |
-| Technical prose (`short_prose_256`) | 171 / 256 | **25.08 tok/s** | 35.40 / 33.69 tok/s | **41.27 tok/s** (`1.34/15`) | **41.59\* tok/s** (`4K`, `40.30*` 64K) | **2.88x** / **+23.4%** |
-| Repetitive text (`short_rep_192`) | 159 / 120 | **25.16 tok/s** | 116.95 / 121.60\* tok/s | **163.62 tok/s** (`8.15/15`) | **182.08\* tok/s** (`4K`, `8.92/15`, `178.03*` 64K) | **2.64x** / **+49.7%** |
-| Long context 16K decode (`k8v4`) | 15,461 / 84 | n/a | 46.36 / 49.40\* tok/s | **51.68 tok/s** (`3.15/15`) | **55.21\* tok/s** (`3.37/15`) | **2.57x** / **+11.8%** |
-| Long context 64K decode (`k8v4`) | 64,759 / 64 | n/a | 31.56 / 29.82\* tok/s | **29.22 tok/s** (`2.50/15`, auto `Linear16`) | **29.67\* tok/s** (`2.50/15`, auto `Linear16`) | **1.32x** / -0.5% |
-| Warm prefill 16K (`chunk=2048`) | 15,461 | n/a | 3,070.4 / 3,066.5 tok/s | **3,297.0 tok/s** (`4.69 s`) | **3,334.0 tok/s** (`4.64 s`) | **+88.5%** / **+8.7%** |
-| Warm prefill 64K (`chunk=2048`) | 64,759 | n/a | 2,818.9 / 2,823.2 tok/s | **2,865.3 tok/s** (`22.60 s`) | **2,871.0 tok/s** (`22.56 s`) | **+62.2%** / **+1.7%** |
-| Steady-state speculative cycle | short ctx | **39.7 ms/tok** (Path A) | 61.3 ms (`Tree32`) | **56.0-56.7 ms** (`Tree32`) | **54.4-54.7 ms** (`Tree32`) | **-57.1%** / **-11.3%** |
-| Max single-chip native context | 32 GB `p150a` | 512K target-only | 512K (`38.12 tok/s`) | **512K DFlash2 + `Tree32`** | **512K DFlash2 + `Tree32`** (`43.92 tok/s`, `34.5 s` load) | **2.0x vs v4** |
+| Workload | Prompt / Out | Path A Target-Only (v1 / v9 / **v10**) | v9 `OBLITERATUS` (`BFP4-GPTQ*`) | **v10** `dealignai` All-`BFP4` (`BFP4-GPTQ*`) | v10 Gain vs v1 / v9 |
+|---|---:|---:|---:|---:|---:|
+| Path A Target-Only (`--no-dflash`) | 168 / 256 | 10.73 / 25.16 / **24.75 tok/s** (`26.91` dev) | 25.16 tok/s | **24.75 tok/s** (`40.4 ms/tok`) | **2.31x** / -1.6% |
+| Structured code (`short_code_256`) | 168 / 256 | 24.75 tok/s | 45.66\* tok/s (`1.55/15`) | **57.66\* tok/s** (`2.11/15`) | **2.78x** / **+26.3%** |
+| Technical prose (`short_prose_256`) | 171 / 256 | 24.75 tok/s | 41.59\* tok/s (`1.34/15`) | **45.13\* tok/s** (`1.93/15`) | **3.12x** / **+8.5%** |
+| Repetitive text (`short_rep_192`) | 159 / 168 | 24.75 tok/s | 182.08\* tok/s (`8.92/15`) | **119.46\* tok/s** (`7.79/15`; `169.30*` @ `8.92/15`) | **2.46x** peak |
+| Long context 16K decode (`k8v4`) | 15,461 / 108 | n/a | 55.21\* tok/s (`3.37/15`) | **58.84\* tok/s** (`3.65/15`) | **2.74x** / **+6.6%** |
+| Long context 64K decode (`k8v4` + `Tree32`) | 64,759 / 64 | n/a | 29.67\* tok/s (`2.50/15`, `Linear16`) | **52.27\* tok/s** (`4.25/15`, `Tree32`) | **2.32x** / **+76.2%** |
+| Warm prefill 16K (`chunk=2048`) | 15,461 | n/a | 3,334.0 tok/s | **2,689.4 tok/s** (`3,045.1` A/B) | **+52.0%** vs v1 |
+| Warm prefill 64K (`chunk=2048`) | 64,759 | n/a | 2,871.0 tok/s | **2,842.2 tok/s** (`22.78 s`) | **+60.6%** vs v1 |
+| Tool-calling 16-case suite (ATEM) | 12 single + 4 par | n/a | 14/16 (`16/16` bare markers) | **16/16** (`0/16` bare markers) | **100% clean** |
+| Max single-chip native context | 32 GB `p150a` | 512K (`k8v4`) | 512K (`43.92 tok/s`) | **1,048,576 (`1M`)** (`BFP4` global KV, **`47.72 tok/s`**, `36.05 s` load) | **2.0x** context |
 
 \* With `--lm-head-dtype bfp4 --lm-head-cpu-rescore` (on-device `BFP4-GPTQ` `FastHead.topk16` shortlist + RAM-cached exact BF16 `lm_head.weight` rescore).
 
@@ -70,6 +68,7 @@ Measured with `scripts/bench_concurrency.py` on the standalone v9 All-`BFP4` bun
 | DFlash2 `FastDFlashAttnPrepKvOp` | `32Q/8KV x 128D`, `BF16` | 48-core propose / 16-core `kv_only` | Stock split+norm+RoPE+scatter | **15.03 us** (`0.075 ms` x5) | `Q PCC=0.999994, KV PCC=1.0` |
 | DFlash2 `FastDFlashSdpaOp` (`KC=4`) | `32Q/8KV x 128D`, non-causal | 32-core tiled FP32 online softmax | Stock 40 MB slice + 2 MB mask | **10.8-27.6 us** (short) / **139.8 us** (2048) | `PCC >= 0.999957`, zero pad |
 | Prefill `prefill_glu_mlp` (`bf16`) | `M=2048, K=6656, I=19968`, `BFP4` | Direct `gate_up_stream` (`W_LAYOUT=2`), 110 cores | `4.315 ms` (unstream + stock) | **3.100 ms** (`161.2 ms` x52) | **`-63.2 ms`/chunk**, `PCC=0.99989` |
+| Target `FastVerifySdpaGateOp` (96-core) | 32Q/2KV x 128D, `Tree32` | 3-way Split-KV + fused Sigmoid Gate | `25.2 / 63.6 ms` (stock 16K/64K) | **5.36 / 19.56 ms** (`138.3 us` SWA) | **`4.7x` / `3.3x`**, eliminates `FastConcatGateOp` |
 | Target `FastAttnPrepKvOp` (`tree32`) | 32 rows (`1+15+16`), SWA / `k8v4` | `32 Q + 4 KV + 64 branch` cores (`tree_mode=1/3`) | `606.7 us` (36-core) | **62.7-69.3 us** | **`9.68x` vs 36-core** |
 
 ### Silicon Ablation Notes (Measured & Kept vs Rejected)
@@ -114,41 +113,42 @@ export TT_METAL_HOME="$(python -c 'import pathlib, ttnn; print(pathlib.Path(ttnn
 export ARCH_NAME=blackhole
 ```
 
-### 2. Download the Pre-Built Standalone v9 Uncensored Bundle (Recommended)
+### 2. Download the Pre-Built Standalone v10 Uncensored Bundle (Recommended)
 
-The standalone Hugging Face bundle (~22.1 GiB, 535 files) includes compact host `embed_tokens` + BF16 `lm_head` weights, matched DFlash2 `BFP4-GPTQ` codebooks, and pre-built `.tensorbin` device caches (including both `BFP8` and `BFP4-GPTQ` LM heads) with no 60 GB BF16 download or quantization run:
+The standalone Hugging Face bundle (~22 GiB) includes compact host `embed_tokens` + BF16 `lm_head` weights, matched DFlash2 `BFP4-GPTQ` codebooks, and pre-built `.tensorbin` device caches (including both `BFP8` and `BFP4-GPTQ` LM heads) built from `dealignai/Muse-Glimmer-1.5-30B-UNCENSORED-BF16` with no 60 GB BF16 download or quantization run:
 
 ```bash
-hf download duycaoxyz/Muse-Glimmer-1.5-30B-Uncensored-p150a --local-dir ./bundle_v9
+hf download duycaoxyz/Muse-Glimmer-1.5-30B-Uncensored-p150a --local-dir ./bundle_v10
 
-export TT_CACHE_PATH=./bundle_v9/cache/target_cache
+export TT_CACHE_PATH=./bundle_v10/cache/target_cache
 python -m muse_glimmer.server.server \
-  --model-path ./bundle_v9/weights/Muse-Glimmer-1.5-30B-OBLITERATED-ALL-BFP4-GPTQ \
-  --assistant-path ./bundle_v9/weights/Muse-Glimmer-1.5-30B-OBLITERATED-assistant-BFP4-GPTQ \
+  --model-path ./bundle_v10/weights/Muse-Glimmer-1.5-30B-DEALIGNAI-V10-BFP4-GPTQ \
+  --assistant-path ./bundle_v10/weights/Muse-Glimmer-1.5-30B-DEALIGNAI-V10-assistant-BFP4-GPTQ \
   --attention-dtype bfp4 \
   --dflash-mlp-dtype bfp4 --dflash-attn-dtype bfp4 --dflash-fc-dtype bfp4 \
+  --lm-head-dtype bfp4 --lm-head-cpu-rescore \
   --kv-cache-dtype auto \
   --max-seq-len 65536 \
-  --tree-verify --tree-temp 0.7 \
+  --tree-verify --tree-temp 0.7 --tree-max-context 0 \
   --prefix-cache-snapshots 2 \
   --host 0.0.0.0 --port 8000
 ```
 
-Add `--lm-head-dtype bfp4 --lm-head-cpu-rescore` to free `~720 MB` device DRAM and lift speed (`55.21 tok/s` at 16K, `182.08 tok/s` repetitive), or pass `--max-seq-len 524288` for native 512K context on one 32 GB `p150a`.
+Pass `--max-seq-len 1048576` for native `1M` context (`BFP4` global KV + `BFP8` SWA ring) on one 32 GB `p150a`.
 
-### 3. Alternative: Build From Source Weights or Run Matched `INT4` + AtomicChat LoRA
+### 3. Alternative: Build From Source Weights
 
-Quantize `OBLITERATUS/Muse-Glimmer-1.5-30B-OBLITERATED` + `meta-models/Muse-Glimmer-1.5-30B-assistant` from scratch (~47 min on one `p150a`):
+Quantize `dealignai/Muse-Glimmer-1.5-30B-UNCENSORED-BF16` + `meta-models/Muse-Glimmer-1.5-30B-assistant` from scratch (~49 min on one `p150a`):
 
 ```bash
-hf download OBLITERATUS/Muse-Glimmer-1.5-30B-OBLITERATED --local-dir ./weights/Muse-Glimmer-1.5-30B-OBLITERATED
+hf download dealignai/Muse-Glimmer-1.5-30B-UNCENSORED-BF16 --local-dir ./weights/Muse-Glimmer-1.5-30B-UNCENSORED-BF16
 hf download meta-models/Muse-Glimmer-1.5-30B-assistant --local-dir ./weights/Muse-Glimmer-1.5-30B-assistant
 
 python scripts/quantize_bfp4_gptq.py \
-  --model-path ./weights/Muse-Glimmer-1.5-30B-OBLITERATED \
-  --out-dir ./weights/Muse-Glimmer-1.5-30B-OBLITERATED-ALL-BFP4-GPTQ \
+  --model-path ./weights/Muse-Glimmer-1.5-30B-UNCENSORED-BF16 \
+  --out-dir ./weights/Muse-Glimmer-1.5-30B-DEALIGNAI-V10-BFP4-GPTQ \
   --assistant-path ./weights/Muse-Glimmer-1.5-30B-assistant \
-  --assistant-out-dir ./weights/Muse-Glimmer-1.5-30B-OBLITERATED-assistant-BFP4-GPTQ \
+  --assistant-out-dir ./weights/Muse-Glimmer-1.5-30B-DEALIGNAI-V10-assistant-BFP4-GPTQ \
   --quantize-attn --quantize-lm-head \
   --calib-tokens 16384 --down-groups 2 \
   --damp 0.15 --down-damp 0.25 --attn-damp 0.20 --o-damp 0.12
@@ -200,8 +200,10 @@ python scripts/bench_concurrency.py \
 
 ## Credits
 
-- **Meta:** [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), and assistant weights and model architecture.
-- **OBLITERATUS ([OBLITERATUS/Muse-Glimmer-1.5-30B-OBLITERATED](https://huggingface.co/OBLITERATUS/Muse-Glimmer-1.5-30B-OBLITERATED)):** Clean `L8..L51` residual-stream abliterated BF16 base checkpoint used for v9 All-`BFP4` GPTQ.
+- **Meta:** [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), [Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant), and model architecture.
+- **DealignAI ([dealignai/Muse-Glimmer-1.5-30B-UNCENSORED-BF16](https://huggingface.co/dealignai/Muse-Glimmer-1.5-30B-UNCENSORED-BF16)):** Uncensored BF16 base checkpoint used for v10 All-`BFP4` GPTQ (`16/16` clean ATEM tool calling, `0/16` bare assistant markers, higher DFlash2 acceptance).
+- **OBLITERATUS ([OBLITERATUS/Muse-Glimmer-1.5-30B-OBLITERATED](https://huggingface.co/OBLITERATUS/Muse-Glimmer-1.5-30B-OBLITERATED)):** Clean `L8..L51` residual-stream abliterated BF16 base checkpoint used for v8/v9.
+- **Mike O'Connor ([moconnor/muse-glimmer-1.5-30b-qb2-regen](https://huggingface.co/moconnor/muse-glimmer-1.5-30b-qb2-regen), Apache-2.0):** Shared-KV FlashGQA verification and `BFP4` global KV 1M-context architecture ideas adapted to single-chip TTNN in v10.
 - **AtomicChat ([Muse-Glimmer-1.5-30B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF), Apache-2.0):** Rank-1 residual-stream abliteration GGUF LoRA supported via `--lora-gguf`.
 - **LottoLabs ([Inkling-2-Mini-TT-Mixed-BFP4-BFP8-P150-tt-model](https://huggingface.co/Lottolabs/Inkling-2-Mini-TT-Mixed-BFP4-BFP8-P150-tt-model), Apache-2.0):** DRAM-streaming decode matmul, fused SwiGLU, link-disjoint NoC0 placement, and fused streaming LM head design adapted in `muse_glimmer/tt/fast/`.
 - **Xylolabs ([XylolabsInc/tensix-bfp-gptq](https://github.com/XylolabsInc/tensix-bfp-gptq)):** Exact `bfloat4_b` Hessian GPTQ and per-block `(E, E-1)` exponent search algorithm adapted in `scripts/quantize_bfp4_gptq.py`.

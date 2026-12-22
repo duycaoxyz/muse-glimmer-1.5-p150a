@@ -17,17 +17,20 @@ DEFAULT_MODEL_PATH = os.getenv("MUSE_TARGET_DIR", "./weights/Muse-Glimmer-1.5-30
 
 
 def resolve_kv_cache_dtypes(kv_cache_dtype, max_seq_len: int | None = None):
-    """Return (swa_dtype, global_dtype) from 'auto'|'hybrid'|'k8v4'|'bf16'|'bfp8' or a TTNN dtype.
+    """Return (swa_dtype, global_dtype) from 'auto'|'hybrid'|'k8v4'|'bfp4'|'bf16'|'bfp8' or a TTNN dtype.
 
     Each returned entry is either a single ttnn.DataType or a (k_dtype, v_dtype) tuple.
     With ring-buffered SWA KV (39 layers = 327 MB constant), 'auto' uses:
       - <= 128K: full BF16 on all layers (3.8 GB at 64K, 7.3 GB at 128K)
       - <= 384K: hybrid (BF16 SWA ring + BFP8 global)
-      - >  384K: k8v4 (BF16 SWA ring + BFP8 K / BFP4 V global -> fits 512K with DFlash2!)
+      - <= 512K: k8v4 (BF16 SWA ring + BFP8 K / BFP4 V global -> fits 512K with DFlash2!)
+      - >  512K: bfp4 (BFP8 SWA ring + BFP4 global -> fits 1M native context on 1x 32 GB p150a!)
     """
     if isinstance(kv_cache_dtype, str):
         key = kv_cache_dtype.strip().lower()
         if key == "auto":
+            if max_seq_len is not None and max_seq_len > 524288:
+                return ttnn.bfloat8_b, ttnn.bfloat4_b
             if max_seq_len is not None and max_seq_len > 393216:
                 return ttnn.bfloat16, (ttnn.bfloat8_b, ttnn.bfloat4_b)
             if max_seq_len is not None and max_seq_len > 131072:
@@ -37,12 +40,14 @@ def resolve_kv_cache_dtypes(kv_cache_dtype, max_seq_len: int | None = None):
             return ttnn.bfloat16, ttnn.bfloat8_b
         if key == "k8v4":
             return ttnn.bfloat16, (ttnn.bfloat8_b, ttnn.bfloat4_b)
+        if key == "bfp4":
+            return ttnn.bfloat8_b, ttnn.bfloat4_b
         if key == "bf16":
             return ttnn.bfloat16, ttnn.bfloat16
         if key == "bfp8":
             return ttnn.bfloat8_b, ttnn.bfloat8_b
         raise ValueError(
-            f"Unsupported kv_cache_dtype={kv_cache_dtype!r}; expected 'auto', 'hybrid', 'k8v4', 'bf16', or 'bfp8'"
+            f"Unsupported kv_cache_dtype={kv_cache_dtype!r}; expected 'auto', 'hybrid', 'k8v4', 'bfp4', 'bf16', or 'bfp8'"
         )
     return kv_cache_dtype, kv_cache_dtype
 

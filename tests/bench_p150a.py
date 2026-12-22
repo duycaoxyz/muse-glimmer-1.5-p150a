@@ -34,7 +34,7 @@ def main():
     parser.add_argument("--tree-verify", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--tree-temp", type=float, default=0.7)
     parser.add_argument("--tree-max-context", type=int, default=0)
-    parser.add_argument("--kv-cache-dtype", choices=("auto", "hybrid", "k8v4", "bf16", "bfp8"), default="auto")
+    parser.add_argument("--kv-cache-dtype", choices=("auto", "hybrid", "k8v4", "bfp4", "bf16", "bfp8"), default="auto")
     parser.add_argument("--prefill-chunk-size", type=int, default=2048)
     parser.add_argument("--prefix-cache-snapshots", type=int, default=0)
     parser.add_argument("--mlp-bfp8-layers", default="", help="Comma-separated target layer indices to keep in BFP8 MLP")

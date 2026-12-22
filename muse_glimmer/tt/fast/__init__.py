@@ -7,6 +7,7 @@ from .attn_prep_kv import FastAttnPrepKvOp
 from .common import CachedProgram, TILE_BYTES, plan_noc0_workers, row_ranges, stream_workers
 from .concat_gate import FastConcatGateOp
 from .dflash_attn import FastDFlashAttnPrepKvOp, FastDFlashSdpaOp
+from .verify_sdpa import FastVerifySdpaGateOp, build_linear_cand_mask, build_tree_cand_mask
 from .decode_matmul import (
     PRESETS,
     Preset,

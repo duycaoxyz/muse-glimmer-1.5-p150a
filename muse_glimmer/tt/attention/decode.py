@@ -44,8 +44,10 @@ def packed_decode_forward(
     fast_attn_prep=None,
     fast_attn_prep_kv=None,
     fast_concat_gate=None,
+    fast_verify_sdpa_gate=None,
     tree_meta=None,
     packed_batch_meta=None,
+    cand_mask=None,
 ):
     """Verify a physical packed block while every query shares one paged cache."""
     if kv_cache is None:
@@ -82,6 +84,47 @@ def packed_decode_forward(
             is_tree = (tree_meta is not None) and not is_batch
             meta_tensor = packed_batch_meta if is_batch else (tree_meta if is_tree else position_idx)
             t_mode = 3 if is_batch else (1 if is_tree else 0)
+            use_shared_sdpa = (
+                fast_verify_sdpa_gate is not None
+                and cand_mask is not None
+                and not is_batch
+                and real_p <= 32
+            )
+            if use_shared_sdpa:
+                q, k_cand, v_cand = fast_attn_prep_kv(
+                    qg,
+                    k_cache,
+                    v_cache,
+                    meta_tensor,
+                    cos,
+                    sin,
+                    real_p=real_p,
+                    tree_mode=t_mode,
+                    q_head_major=True,
+                    emit_cand_kv=True,
+                )
+                if owns_rope:
+                    ttnn.deallocate(cos)
+                    ttnn.deallocate(sin)
+                gated = fast_verify_sdpa_gate(
+                    q,
+                    k_cache,
+                    v_cache,
+                    k_cand,
+                    v_cand,
+                    qg,
+                    meta_tensor,
+                    cand_mask,
+                    real_p=real_p,
+                    tree_mode=t_mode,
+                )
+                ttnn.deallocate(q)
+                ttnn.deallocate(k_cand)
+                ttnn.deallocate(v_cand)
+                ttnn.deallocate(qg)
+                output = weights.stream_o_proj(gated, rows=real_p, x_first=True)
+                ttnn.deallocate(gated)
+                return output, None
             q = fast_attn_prep_kv(
                 qg,
                 k_cache,

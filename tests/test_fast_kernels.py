@@ -1401,3 +1401,120 @@ def test_v9_fast_attn_prep_kv_batched_scatter(mesh_device):
 
     for t in (qg_tt, k_cache, v_cache, meta_tt, q_out):
         ttnn.deallocate(t)
+
+
+@pytest.mark.parametrize(
+    "tree_mode,real_p,start_pos,sliding_window,ring_pages,kv_dtypes",
+    [
+        (0, 16, 0, 0, 0, (ttnn.bfloat16, ttnn.bfloat16)),
+        (0, 16, 145, 0, 0, (ttnn.bfloat8_b, ttnn.bfloat4_b)),
+        (1, 32, 145, 0, 0, (ttnn.bfloat4_b, ttnn.bfloat4_b)),
+        (1, 32, 2100, 2048, 64, (ttnn.bfloat16, ttnn.bfloat16)),
+    ],
+)
+def test_v10_fast_verify_sdpa_gate(mesh_device, tree_mode, real_p, start_pos, sliding_window, ring_pages, kv_dtypes):
+    """Verify FastVerifySdpaGateOp (Linear16 + Tree32, global BF16/k8v4/BFP4 + SWA ring boundary) vs PyTorch FP32."""
+    import math
+    from muse_glimmer.tt.fast import FastVerifySdpaGateOp, build_linear_cand_mask, build_tree_cand_mask
+
+    torch.manual_seed(2026 + start_pos + tree_mode)
+    hq, hkv, hd = 32, 2, 128
+    qkv_dim = (hq + 2 * hkv) * hd
+    gate_dim = hq * hd
+    scale = 3.87 / math.sqrt(hd)
+    k_dt, v_dt = kv_dtypes
+
+    q_host = torch.randn(1, hq, 32, hd, dtype=torch.bfloat16) * 0.3
+    k_cand_host = torch.randn(1, hkv, 32, hd, dtype=torch.bfloat16) * 0.3
+    v_cand_host = torch.randn(1, hkv, 32, hd, dtype=torch.bfloat16) * 0.3
+    qg_host = torch.randn(1, 1, 32, qkv_dim + gate_dim, dtype=torch.bfloat16) * 0.3
+
+    num_pages = ring_pages if ring_pages > 0 else max(8, (start_pos + 63) // 64 + 2)
+    k_cache_host = torch.randn(num_pages, hkv, 64, hd, dtype=torch.bfloat16) * 0.3
+    v_cache_host = torch.randn(num_pages, hkv, 64, hd, dtype=torch.bfloat16) * 0.3
+
+    q_tt = ttnn.from_torch(q_host, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    kc_tt = ttnn.from_torch(k_cache_host, device=mesh_device, dtype=k_dt, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    vc_tt = ttnn.from_torch(v_cache_host, device=mesh_device, dtype=v_dt, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    kcand_tt = ttnn.from_torch(k_cand_host, device=mesh_device, dtype=k_dt, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    vcand_tt = ttnn.from_torch(v_cand_host, device=mesh_device, dtype=v_dt, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    qg_tt = ttnn.from_torch(qg_host, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    if tree_mode == 1:
+        parent = [-1] + list(range(15)) + [0, 1, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        depth = [0] * 32
+        for i in range(1, 32):
+            depth[i] = depth[parent[i]] + 1
+        meta_vals = [start_pos, 0, -1] + depth + [0] + parent[1:]
+        meta_vals.extend([0] * (96 - len(meta_vals)))
+        meta_tt = ttnn.from_torch(torch.tensor([meta_vals], dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        cmask_host = build_tree_cand_mask(parent, real_p)
+    else:
+        depth = list(range(real_p)) + [0] * (32 - real_p)
+        pos = [start_pos + i if i < real_p else 0 for i in range(32)]
+        meta_tt = ttnn.from_torch(torch.tensor([pos], dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        cmask_host = build_linear_cand_mask(real_p)
+    cmask_tt = ttnn.from_torch(cmask_host, device=mesh_device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    op = FastVerifySdpaGateOp(
+        mesh_device,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim=hd,
+        scale=scale,
+        ring_pages=ring_pages,
+        sliding_window=sliding_window,
+    )
+    out_tt = op(q_tt, kc_tt, vc_tt, kcand_tt, vcand_tt, qg_tt, meta_tt, cmask_tt, real_p=real_p, tree_mode=tree_mode)
+    got = ttnn.to_torch(out_tt).float()[0, 0, :real_p]
+
+    # Exact PyTorch FP32 reference using the exact quantized cache/candidate tensors
+    kc_q = ttnn.to_torch(kc_tt).float()
+    vc_q = ttnn.to_torch(vc_tt).float()
+    kcand_q = ttnn.to_torch(kcand_tt).float()[0]  # [hkv, 32, hd]
+    vcand_q = ttnn.to_torch(vcand_tt).float()[0]
+    qf = q_host[0, :, :real_p, :].float()  # [hq, real_p, hd]
+    gate = qg_host[0, 0, :real_p, qkv_dim:].float()
+
+    # Build physical prefix [hkv, start_pos, hd]
+    if start_pos > 0:
+        min_pos = max(0, start_pos - sliding_window) if sliding_window > 0 else 0
+        pos_list = list(range(min_pos, start_pos))
+        kp_list, vp_list = [], []
+        for t in pos_list:
+            pg = (t // 64) % ring_pages if ring_pages > 0 else (t // 64)
+            kp_list.append(kc_q[pg, :, t % 64, :])
+            vp_list.append(vc_q[pg, :, t % 64, :])
+        k_pref = torch.stack(kp_list, dim=1)  # [hkv, P, hd]
+        v_pref = torch.stack(vp_list, dim=1)
+        k_all = torch.cat([k_pref, kcand_q], dim=1)
+        v_all = torch.cat([v_pref, vcand_q], dim=1)
+        n_pref = len(pos_list)
+    else:
+        pos_list = []
+        k_all = kcand_q
+        v_all = vcand_q
+        n_pref = 0
+
+    # Exact attention mask [real_p, n_pref + 32]
+    attn_mask = torch.full((real_p, n_pref + 32), -1e9, dtype=torch.float32)
+    for r in range(real_p):
+        qpos = start_pos + depth[r]
+        min_k = max(0, qpos + 1 - sliding_window) if sliding_window > 0 else 0
+        for ci, kpos in enumerate(pos_list):
+            if kpos >= min_k:
+                attn_mask[r, ci] = 0.0
+        attn_mask[r, n_pref:] = cmask_host[0, 0, r, :]
+
+    q_per_kv = hq // hkv
+    k_rep = k_all.repeat_interleave(q_per_kv, dim=0)
+    v_rep = v_all.repeat_interleave(q_per_kv, dim=0)
+    scores = torch.matmul(qf, k_rep.transpose(-2, -1)) * scale + attn_mask.unsqueeze(0)
+    probs = torch.softmax(scores, dim=-1)
+    ctx = torch.matmul(probs, v_rep).transpose(0, 1).reshape(real_p, hq * hd)
+    ref = ctx * torch.sigmoid(gate)
+
+    ok, pcc = comp_pcc(ref, got, 0.998)
+    assert ok, f"FastVerifySdpaGateOp failed (tree={tree_mode}, p={real_p}, start={start_pos}, swa={sliding_window}): PCC={pcc:.6f}"
+    for t in (q_tt, kc_tt, vc_tt, kcand_tt, vcand_tt, qg_tt, meta_tt, cmask_tt, out_tt):
+        ttnn.deallocate(t)

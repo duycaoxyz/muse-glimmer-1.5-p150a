@@ -28,6 +28,7 @@ from muse_glimmer.server.protocol import (
     validate_reasoning_strength,
 )
 from muse_glimmer.tt.common import DEFAULT_MODEL_PATH, create_tt_model
+from muse_glimmer.tt.fast import build_linear_cand_mask, build_tree_cand_mask
 from muse_glimmer.tt.dflash2 import DFlash2Config, DFlash2Drafter
 from muse_glimmer.tt.dflash2.rope import build_rope_cache
 from muse_glimmer.tt.dflash2.selector import accept_tree
@@ -370,6 +371,9 @@ class Engine:
                 for _ in self.dflash_config.target_layer_ids
             )
 
+        self._linear_cand_mask_cpu = build_linear_cand_mask(PHYSICAL_VERIFY_TOKENS)
+        self._verify_cand_mask = self._to_tt(self._linear_cand_mask_cpu, dtype=ttnn.float32)
+        self._verify_cand_mask_mode: int | None = PHYSICAL_VERIFY_TOKENS
         self._decode_trace_ids: dict[str, int] = {}
         self._pending_host_tensors: list = []
         self._fixed_anchor_length = 0
@@ -506,6 +510,7 @@ class Engine:
             sin = ttnn.unsqueeze_to_4D(ttnn.embedding(position_idx, sin_cache, layout=ttnn.TILE_LAYOUT))
             rope_packed[layer_type] = (cos, sin)
 
+        self._ensure_linear_cand_mask()
         packed = {
             "p": physical_p,
             "real_p": real_p,
@@ -517,8 +522,19 @@ class Engine:
             "page_table": self.decode_page_table,
             "swa_page_table": self.swa_decode_page_table,
             "retain_tail": False,
+            "cand_mask": self._verify_cand_mask,
         }
         return hidden, packed
+
+    def _ensure_linear_cand_mask(self):
+        if self._verify_cand_mask_mode != PHYSICAL_VERIFY_TOKENS:
+            self._copy_to_device(
+                self._verify_cand_mask,
+                self._linear_cand_mask_cpu,
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+            )
+            self._verify_cand_mask_mode = PHYSICAL_VERIFY_TOKENS
 
     @staticmethod
     def _slice_and_concat_taps(taps, count: int):
@@ -723,6 +739,7 @@ class Engine:
             dtype=ttnn.int32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
+        self._ensure_linear_cand_mask()
 
     def _refresh_verify_tree(self, tree: tuple[list[int], list[int], list[int]], start: int):
         y, parent, depth = tree
@@ -752,6 +769,13 @@ class Engine:
         meta_vals.extend([0] * (96 - len(meta_vals)))
         meta = torch.tensor([meta_vals], dtype=torch.int32)
         self._copy_to_device(self._tree_meta, meta, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        self._copy_to_device(
+            self._verify_cand_mask,
+            build_tree_cand_mask(parent, PHYSICAL_VERIFY_TOKENS),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        self._verify_cand_mask_mode = -1
 
         pg = int(start) // KV_PAGE_SIZE
         if pg != self._tree_last_pg:
@@ -813,6 +837,7 @@ class Engine:
             "page_table": self.decode_page_table,
             "swa_page_table": self.swa_decode_page_table,
             "retain_tail": False,
+            "cand_mask": self._verify_cand_mask,
         }
         if use_tree:
             packed["tree_meta"] = self._tree_meta
@@ -1813,9 +1838,9 @@ def run_server(args=None):
     parser.add_argument("--max-seq-len", type=int, default=8192)
     parser.add_argument(
         "--kv-cache-dtype",
-        choices=("auto", "hybrid", "k8v4", "bf16", "bfp8"),
+        choices=("auto", "hybrid", "k8v4", "bfp4", "bf16", "bfp8"),
         default="auto",
-        help="Target paged KV precision: auto (BF16 <=128K, hybrid <=384K, k8v4 >384K), hybrid, k8v4 (BFP8 K / BFP4 V global), bf16, or bfp8",
+        help="Target paged KV precision: auto (BF16 <=128K, hybrid <=384K, k8v4 <=512K, bfp4 >512K), hybrid, k8v4, bfp4, bf16, or bfp8",
     )
     parser.add_argument(
         "--prefill-chunk-size",

@@ -8,7 +8,7 @@ import math
 import torch
 import ttnn
 
-from muse_glimmer.tt.fast import FastAttnPrepKvOp, FastAttnPrepOp, FastConcatGateOp
+from muse_glimmer.tt.fast import FastAttnPrepKvOp, FastAttnPrepOp, FastConcatGateOp, FastVerifySdpaGateOp
 
 from .decode import packed_decode_forward
 from .kv_cache import PAGE_BLOCK_SIZE, TREE_SCRATCH_PAGES, init_kv_cache, swa_ring_page_count
@@ -126,10 +126,20 @@ class MuseGlimmerAttention:
                 head_dim=config.head_dim,
                 qkv_dim=qkv_dim,
             )
+            self.fast_verify_sdpa_gate = FastVerifySdpaGateOp(
+                device,
+                num_q_heads=config.num_attention_heads,
+                num_kv_heads=config.num_key_value_heads,
+                head_dim=config.head_dim,
+                scale=config.attention_scale,
+                ring_pages=self.ring_pages,
+                sliding_window=config.sliding_window or 0,
+            )
         else:
             self.fast_attn_prep = None
             self.fast_attn_prep_kv = None
             self.fast_concat_gate = None
+            self.fast_verify_sdpa_gate = None
 
     def promote_tree_winner(self, kv_meta, kv_cache=None):
         cache = kv_cache or self.kv_cache
@@ -209,8 +219,10 @@ class MuseGlimmerAttention:
             fast_attn_prep=self.fast_attn_prep,
             fast_attn_prep_kv=self.fast_attn_prep_kv,
             fast_concat_gate=self.fast_concat_gate,
+            fast_verify_sdpa_gate=self.fast_verify_sdpa_gate,
             tree_meta=packed.get("tree_meta"),
             packed_batch_meta=b_meta,
+            cand_mask=packed.get("cand_mask"),
         )
         return output
 

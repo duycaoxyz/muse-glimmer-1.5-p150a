@@ -88,10 +88,14 @@ class FastAttnPrepKvOp:
         k_cache,
         v_cache,
         kv_meta,
+        k_cand,
+        v_cand,
         *,
         real_p: int,
         tree_mode: int,
         scratch_base: int,
+        q_head_major: bool = False,
+        emit_cand_kv: bool = False,
     ):
         k_fmt = _FMT_CODE[k_cache.dtype]
         v_fmt = _FMT_CODE[v_cache.dtype]
@@ -119,6 +123,8 @@ class FastAttnPrepKvOp:
             ("scratch_base", int(scratch_base)),
             ("tree_mode", int(tree_mode)),
             ("tree_parallel", tree_parallel),
+            ("q_head_major", int(q_head_major)),
+            ("emit_cand_kv", int(emit_cand_kv)),
         ]
         ncrisc_ct = (
             ttnn.TensorAccessorArgs(qg).get_compile_time_args()
@@ -130,6 +136,8 @@ class FastAttnPrepKvOp:
             + ttnn.TensorAccessorArgs(k_cache).get_compile_time_args()
             + ttnn.TensorAccessorArgs(v_cache).get_compile_time_args()
             + ttnn.TensorAccessorArgs(kv_meta).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(k_cand).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(v_cand).get_compile_time_args()
         )
         common_rt = [
             int(qg.buffer_address()),
@@ -139,6 +147,8 @@ class FastAttnPrepKvOp:
             int(k_cache.buffer_address()),
             int(v_cache.buffer_address()),
             int(kv_meta.buffer_address()),
+            int(k_cand.buffer_address()),
+            int(v_cand.buffer_address()),
         ]
 
         brisc_per_core = None
@@ -221,6 +231,8 @@ class FastAttnPrepKvOp:
         real_p: int = 16,
         tree_mode: int = 0,
         scratch_base: int | None = None,
+        q_head_major: bool = False,
+        emit_cand_kv: bool = False,
     ):
         if int(qg.shape[2]) != 32:
             raise ValueError(f"FastAttnPrepKvOp expects 32-row qg tile, got {tuple(qg.shape)}")
@@ -237,16 +249,35 @@ class FastAttnPrepKvOp:
             )
         cos_t = cos if self.has_rope else qg
         sin_t = sin if self.has_rope else qg
+        q_shape = [1, self.num_q_heads, 32, self.head_dim] if q_head_major else [1, 32, self.num_q_heads, self.head_dim]
         q_out = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 32, self.num_q_heads, self.head_dim]),
+            ttnn.Shape(q_shape),
             ttnn.bfloat16,
             ttnn.TILE_LAYOUT,
             self.device,
             DRAM,
         )
-        key = (int(real_p), int(tree_mode), k_cache.dtype, v_cache.dtype, sb)
+        if emit_cand_kv:
+            k_cand = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, self.num_kv_heads, 32, self.head_dim]),
+                k_cache.dtype,
+                ttnn.TILE_LAYOUT,
+                self.device,
+                DRAM,
+            )
+            v_cand = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, self.num_kv_heads, 32, self.head_dim]),
+                v_cache.dtype,
+                ttnn.TILE_LAYOUT,
+                self.device,
+                DRAM,
+            )
+        else:
+            k_cand = k_cache
+            v_cand = v_cache
+        key = (int(real_p), int(tree_mode), k_cache.dtype, v_cache.dtype, sb, bool(q_head_major), bool(emit_cand_kv))
         cache = self._caches.setdefault(key, CachedProgram())
-        tensors = [qg, cos_t, sin_t, q_out, k_cache, v_cache, kv_meta]
+        tensors = [qg, cos_t, sin_t, q_out, k_cache, v_cache, kv_meta, k_cand, v_cand]
         cache.run(
             tensors,
             lambda: self._build_program(
@@ -257,11 +288,17 @@ class FastAttnPrepKvOp:
                 k_cache,
                 v_cache,
                 kv_meta,
+                k_cand,
+                v_cand,
                 real_p=int(real_p),
                 tree_mode=int(tree_mode),
                 scratch_base=sb,
+                q_head_major=bool(q_head_major),
+                emit_cand_kv=bool(emit_cand_kv),
             ),
         )
+        if emit_cand_kv:
+            return q_out, k_cand, v_cand
         return q_out
 
     def promote_winner(self, k_cache, v_cache, kv_meta, *, scratch_base: int | None = None) -> None:
@@ -269,10 +306,10 @@ class FastAttnPrepKvOp:
         sb = self.scratch_base if scratch_base is None else int(scratch_base)
         if sb + 32 > int(k_cache.shape[0]):
             raise ValueError(f"promote_winner scratch [{sb}, {sb + 32}) exceeds cache pages {int(k_cache.shape[0])}")
-        key = (0, 2, k_cache.dtype, v_cache.dtype, sb)
+        key = (0, 2, k_cache.dtype, v_cache.dtype, sb, False, False)
         cache = self._caches.setdefault(key, CachedProgram())
-        # Pass k_cache as dummy for unused qg/cos/sin/q_out slots so zero extra buffers are allocated.
-        tensors = [k_cache, k_cache, k_cache, k_cache, k_cache, v_cache, kv_meta]
+        # Pass k_cache as dummy for unused qg/cos/sin/q_out/cand slots so zero extra buffers are allocated.
+        tensors = [k_cache, k_cache, k_cache, k_cache, k_cache, v_cache, kv_meta, k_cache, v_cache]
         cache.run(
             tensors,
             lambda: self._build_program(
@@ -283,6 +320,8 @@ class FastAttnPrepKvOp:
                 k_cache,
                 v_cache,
                 kv_meta,
+                k_cache,
+                v_cache,
                 real_p=1,
                 tree_mode=2,
                 scratch_base=sb,
