@@ -21,13 +21,23 @@ import torch
 from pydantic import BaseModel
 
 import ttnn
+from muse_glimmer.server.ngram import PromptNgramDrafter
 from muse_glimmer.server.protocol import (
     IncrementalMuseResponse,
+    extract_messages_and_images,
     normalize_messages,
     parse_tokenizer_response,
     validate_reasoning_strength,
 )
+from muse_glimmer.server.scheduler import ContinuousBatchScheduler, ScheduledRequest
 from muse_glimmer.tt.common import DEFAULT_MODEL_PATH, create_tt_model
+from muse_glimmer.tt.vision import (
+    IMAGE_END_TOKEN_ID,
+    IMAGE_PATCH_TOKEN_ID,
+    IMAGE_START_TOKEN_ID,
+    MuseGlimmerVisionEncoder,
+    expand_image_placeholder_tokens,
+)
 from muse_glimmer.tt.fast import build_linear_cand_mask, build_tree_cand_mask
 from muse_glimmer.tt.dflash2 import DFlash2Config, DFlash2Drafter
 from muse_glimmer.tt.dflash2.rope import build_rope_cache
@@ -69,6 +79,8 @@ class GenerationResult:
     prefill_seconds: float = 0.0
     cache_snapshot_seconds: float = 0.0
     decode_seconds: float = 0.0
+    ngram_hits: int = 0
+    ngram_accepted: int = 0
 
     @property
     def tokens_per_second(self) -> float:
@@ -143,6 +155,10 @@ class Engine:
         spec_backoff_window: int = 8,
         lora_gguf: str | Path | None = None,
         lora_scale: float = 1.0,
+        prompt_ngram: bool = True,
+        vision_weights_path: str | Path | None = None,
+        max_image_tokens: int = 1024,
+        max_batch_size: int = 1,
     ):
         if mesh_device.get_num_devices() != 1:
             raise ValueError("Muse Glimmer supports exactly one device")
@@ -155,7 +171,9 @@ class Engine:
         self.assistant_path = str(assistant_path) if assistant_path else None
         self.use_dflash = bool(use_dflash)
         self.stream_decode = bool(stream_decode)
-        self.swa_ring_buffer = bool(swa_ring_buffer)
+        self.max_batch_size = max(1, int(max_batch_size))
+        # Multi-slot continuous batching requires full disjoint SWA + global page pools.
+        self.swa_ring_buffer = bool(swa_ring_buffer and self.max_batch_size <= 1)
         self.tree_verify = bool(tree_verify and self.use_dflash and self.stream_decode)
         self.tree_temp = float(tree_temp)
         self.tree_max_context = int(tree_max_context)
@@ -166,6 +184,20 @@ class Engine:
         self._prefix_snapshot_bytes = 0
         self.spec_min_accept = float(spec_min_accept)
         self.spec_backoff_window = max(1, int(spec_backoff_window))
+        self.prompt_ngram = bool(prompt_ngram and self.use_dflash)
+        self.vision_encoder: MuseGlimmerVisionEncoder | None = None
+        if vision_weights_path:
+            self.vision_encoder = MuseGlimmerVisionEncoder(
+                mesh_device,
+                vision_weights_path,
+                max_image_tokens=max_image_tokens,
+            )
+        elif MuseGlimmerVisionEncoder.has_vision_weights(self.model_path):
+            self.vision_encoder = MuseGlimmerVisionEncoder(
+                mesh_device,
+                self.model_path,
+                max_image_tokens=max_image_tokens,
+            )
         if trace_mode is None:
             self.trace_mode = "all" if use_trace else "none"
         else:
@@ -456,9 +488,10 @@ class Engine:
         tool_namespace_descriptions: dict[str, str] | None = None,
         current_date: str | None = None,
         knowledge_cutoff: str | None = None,
+        allow_images: bool = False,
     ) -> torch.Tensor:
         messages = prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
-        messages = normalize_messages(messages)
+        messages, _ = extract_messages_and_images(messages, allow_images=allow_images)
         effort = validate_reasoning_strength(reasoning_strength)
         kwargs = {
             "tokenize": True,
@@ -480,18 +513,97 @@ class Engine:
             return out["input_ids"]
         return out
 
+    def _tokenize_and_encode(
+        self,
+        prompt: str | list[dict],
+        *,
+        tools: list[dict] | None = None,
+        reasoning_strength: str = "low",
+        tool_namespace_descriptions: dict[str, str] | None = None,
+        current_date: str | None = None,
+        knowledge_cutoff: str | None = None,
+        images: list | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        messages = prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
+        has_vision = self.vision_encoder is not None
+        normalized, msg_images = extract_messages_and_images(messages, allow_images=has_vision)
+        all_images = list(images or []) + msg_images
+        if all_images and self.vision_encoder is None:
+            raise ValueError("Vision weights are not configured; pass --vision-weights-path to enable images")
+
+        effort = validate_reasoning_strength(reasoning_strength)
+        kwargs = {
+            "tokenize": True,
+            "add_generation_prompt": True,
+            "return_tensors": "pt",
+            "return_dict": False,
+            "tools": tools,
+            "reasoning_effort": effort,
+            "reasoning_strength": effort,
+            "tool_namespace_descriptions": tool_namespace_descriptions or {},
+            "current_date": current_date,
+        }
+        if knowledge_cutoff is not None:
+            kwargs["cutoff_date"] = knowledge_cutoff
+            kwargs["knowledge_cutoff"] = knowledge_cutoff
+        out = self.tokenizer.apply_chat_template(normalized, **kwargs)
+        input_ids = out["input_ids"] if hasattr(out, "input_ids") else out
+        if not all_images:
+            return input_ids, None
+
+        vision_embeds, grid_thw = self.vision_encoder.encode_images(all_images)
+        expanded = expand_image_placeholder_tokens(
+            [int(t) for t in input_ids[0].tolist()],
+            grid_thw,
+            merge_size=self.vision_encoder.merge_size,
+            patch_token_id=self.vision_encoder.image_token_id,
+            start_token_id=IMAGE_START_TOKEN_ID,
+            end_token_id=IMAGE_END_TOKEN_ID,
+        )
+        return torch.tensor([expanded], dtype=torch.long), vision_embeds
+
+    def _embed_with_vision(
+        self,
+        token_ids: torch.Tensor,
+        vision_embeds: torch.Tensor | None = None,
+        vision_offset: int = 0,
+    ) -> tuple[torch.Tensor, int]:
+        """Return normalized BF16 embeddings [1, S, H] with image_token_id rows replaced by vision_embeds."""
+        emb = self._normalized_embeddings(token_ids)
+        if vision_embeds is None:
+            return emb, vision_offset
+        patch_id = self.vision_encoder.image_token_id if self.vision_encoder is not None else IMAGE_PATCH_TOKEN_ID
+        mask = token_ids == patch_id
+        count = int(mask.sum().item())
+        if count > 0:
+            emb[mask] = vision_embeds[vision_offset : vision_offset + count].to(emb.dtype)
+            vision_offset += count
+        return emb, vision_offset
+
     def _normalized_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         embeddings = self.model.raw_token_embeddings(token_ids).float()
         embeddings *= torch.rsqrt(embeddings.square().mean(dim=-1, keepdim=True) + self.model.embed_norm_eps)
         return embeddings.to(torch.bfloat16)
 
-    def _packed_verify_inputs(self, token_ids: torch.Tensor, current_position: int):
+    def _packed_verify_inputs(
+        self,
+        token_ids: torch.Tensor,
+        current_position: int,
+        *,
+        precomputed_embeddings: torch.Tensor | None = None,
+        page_table=None,
+        swa_page_table=None,
+    ):
         real_p = int(token_ids.numel())
         physical_p = PHYSICAL_VERIFY_TOKENS
         if real_p > physical_p:
             raise ValueError(f"Packed verify supports at most {physical_p} tokens")
 
-        embeddings = self._normalized_embeddings(token_ids.reshape(1, real_p))
+        embeddings = (
+            precomputed_embeddings
+            if precomputed_embeddings is not None
+            else self._normalized_embeddings(token_ids.reshape(1, real_p))
+        )
         embeddings = torch.nn.functional.pad(embeddings, (0, 0, 0, physical_p - real_p))
         hidden = self._to_tt(embeddings.unsqueeze(0))
 
@@ -519,8 +631,8 @@ class Engine:
             "page_index": page_index,
             "page_offset": page_offset,
             "rope_packed": rope_packed,
-            "page_table": self.decode_page_table,
-            "swa_page_table": self.swa_decode_page_table,
+            "page_table": page_table if page_table is not None else self.decode_page_table,
+            "swa_page_table": swa_page_table if swa_page_table is not None else self.swa_decode_page_table,
             "retain_tail": False,
             "cand_mask": self._verify_cand_mask,
         }
@@ -1072,8 +1184,14 @@ class Engine:
         self._fixed_anchor_length += committed_count
         self._decode_absolute_position += committed_count
 
-    def _append_prompt_tokens(self, token_ids: list[int]) -> tuple[int, int, int]:
+    def _append_prompt_tokens(
+        self,
+        token_ids: list[int],
+        *,
+        vision_embeds: torch.Tensor | None = None,
+    ) -> tuple[int, int, int]:
         offset = 0
+        vision_offset = 0
         next_token = self.cached_next_token
         chunked_tokens = 0
         packed_tokens = 0
@@ -1087,8 +1205,13 @@ class Engine:
                 chunk_ids = torch.tensor(processed, dtype=torch.long).reshape(1, -1)
                 needs_next_token = offset + chunk_len == len(token_ids)
                 use_fast_id = needs_next_token and self.model.fast_head is not None
+                if vision_embeds is not None:
+                    emb_host, vision_offset = self._embed_with_vision(chunk_ids, vision_embeds, vision_offset)
+                    chunk_hidden = self._to_tt(emb_host.unsqueeze(0))
+                else:
+                    chunk_hidden = self.model.embed_input_ids(chunk_ids)
                 out = self.model(
-                    self.model.embed_input_ids(chunk_ids),
+                    chunk_hidden,
                     is_decode=False,
                     packed={
                         "page_table": self.model.page_table,
@@ -1121,7 +1244,12 @@ class Engine:
                 append_len = min(packed_capacity, remaining, until_aligned)
                 processed = token_ids[offset : offset + append_len]
                 chunk_ids = torch.tensor(processed, dtype=torch.long)
-                hidden, packed = self._packed_verify_inputs(chunk_ids, position)
+                pre_emb = None
+                if vision_embeds is not None:
+                    pre_emb, vision_offset = self._embed_with_vision(
+                        chunk_ids.reshape(1, append_len), vision_embeds, vision_offset
+                    )
+                hidden, packed = self._packed_verify_inputs(chunk_ids, position, precomputed_embeddings=pre_emb)
                 needs_next_token = offset + append_len == len(token_ids)
                 use_fast_id = needs_next_token and self.model.fast_head is not None
                 out = self.model(
@@ -1155,6 +1283,112 @@ class Engine:
             raise RuntimeError("Cannot generate from an empty prompt cache")
         self.cached_next_token = next_token
         return next_token, chunked_tokens, packed_tokens
+
+    def prefill_into_pages(
+        self,
+        token_ids: list[int],
+        pages: list[int],
+        *,
+        ids_out_tt,
+        vision_embeds: torch.Tensor | None = None,
+    ) -> tuple[int | None, int, list[int]]:
+        """Prefill 64-aligned prefix chunks into disjoint physical KV pages.
+
+        Returns `(first_tok_or_None, chunked_tokens, remaining_tail_tokens)`.
+        Any unaligned `< 64` tail is returned for parallel stepping inside the
+        `tree_mode=3` continuous-batch trace (100% exact KV page isolation).
+        """
+        if not token_ids:
+            raise ValueError("Cannot prefill empty prompt")
+        aligned_len = (len(token_ids) // PREFILL_ALIGNMENT) * PREFILL_ALIGNMENT
+        if aligned_len == 0:
+            return None, 0, list(token_ids)
+
+        pt_1_host = torch.tensor(pages, dtype=torch.int32).reshape(1, -1)
+        pt_1_tt = self._to_tt(pt_1_host, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        self.model.reset_prefill_state()
+        offset = 0
+        vision_offset = 0
+        next_token: int | None = None
+        try:
+            while offset < aligned_len:
+                chunk_len = min(self.prefill_chunk_size, aligned_len - offset)
+                processed = token_ids[offset : offset + chunk_len]
+                chunk_ids = torch.tensor(processed, dtype=torch.long).reshape(1, -1)
+                needs_next = (offset + chunk_len == len(token_ids))
+                use_fast_id = needs_next and self.model.fast_head is not None
+                if vision_embeds is not None:
+                    emb_host, vision_offset = self._embed_with_vision(chunk_ids, vision_embeds, vision_offset)
+                    chunk_hidden = self._to_tt(emb_host.unsqueeze(0))
+                else:
+                    chunk_hidden = self.model.embed_input_ids(chunk_ids)
+                logits_tt = self.model(
+                    chunk_hidden,
+                    is_decode=False,
+                    packed={
+                        "page_table": pt_1_tt,
+                        "swa_page_table": pt_1_tt,
+                        "chunk_start": offset,
+                        "logical_length": chunk_len,
+                    },
+                    return_aux_hidden=False,
+                    last_token_only=needs_next,
+                    compute_logits=needs_next,
+                    argmax_ids_out=ids_out_tt if use_fast_id else None,
+                )
+                if needs_next:
+                    next_token = self._read_ids(ids_out_tt, 1)[0] if use_fast_id else self._top1_at(logits_tt, 0)
+                offset += chunk_len
+            ttnn.synchronize_device(self.mesh_device)
+        finally:
+            ttnn.deallocate(pt_1_tt)
+        return next_token, aligned_len, list(token_ids[aligned_len:])
+
+    def prefill_only(
+        self,
+        prompt: str | list[dict],
+        *,
+        tools: list[dict] | None = None,
+        reasoning_strength: str = "low",
+        tool_namespace_descriptions: dict[str, str] | None = None,
+        current_date: str | None = None,
+        knowledge_cutoff: str | None = None,
+        images: list | None = None,
+    ) -> dict:
+        """Warm the prefix KV cache and host LRU snapshot without running decode."""
+        started = time.perf_counter()
+        input_ids, vision_embeds = self._tokenize_and_encode(
+            prompt,
+            tools=tools,
+            reasoning_strength=reasoning_strength,
+            tool_namespace_descriptions=tool_namespace_descriptions,
+            current_date=current_date,
+            knowledge_cutoff=knowledge_cutoff,
+            images=images,
+        )
+        prompt_tokens = [int(t) for t in input_ids[0].tolist()]
+        if len(prompt_tokens) + 32 > self.max_seq_len:
+            raise ValueError("Prompt exceeds max_seq_len")
+        if vision_embeds is not None:
+            self._reset_session_cache()
+            prefix_reused = 0
+        else:
+            prefix_reused = self._reuse_or_reset_prefix(prompt_tokens)
+        suffix = prompt_tokens[prefix_reused:]
+        prefill_started = time.perf_counter()
+        if suffix:
+            self._append_prompt_tokens(suffix, vision_embeds=vision_embeds)
+            ttnn.synchronize_device(self.mesh_device)
+        prefill_seconds = time.perf_counter() - prefill_started if suffix else 0.0
+        if vision_embeds is None:
+            self._maybe_save_prefix_snapshot(prompt_tokens)
+        return {
+            "prompt_tokens": len(prompt_tokens),
+            "cached_tokens": prefix_reused,
+            "prefilled_tokens": len(suffix),
+            "prefill_seconds": round(prefill_seconds, 4),
+            "elapsed_seconds": round(time.perf_counter() - started, 4),
+        }
 
     def _target_only_decode(
         self,
@@ -1213,33 +1447,59 @@ class Engine:
 
         self._tree_prev = 0
         self._tree_winner = 0
+        ngram = (
+            PromptNgramDrafter(block_size=self.dflash_config.block_size)
+            if self.prompt_ngram
+            else None
+        )
+        if ngram is not None:
+            ngram.reset(self.cached_token_ids)
+        ngram_hits = 0
+        ngram_accepted = 0
         while len(generated) < max_new_tokens and generated[-1] not in eos_ids:
-            draft_started = stage_start()
-            self._refresh_fixed_draft(bonus)
-            self._flush_host_copies()
-            if "draft" in self._decode_trace_ids:
-                ttnn.execute_trace(self.mesh_device, self._decode_trace_ids["draft"], cq_id=0, blocking=True)
-                topk_vals, topk_ids, hidden_proj = (
-                    self._draft_topk_vals,
-                    self._draft_topk_ids,
-                    self._draft_hidden_proj,
-                )
-            else:
-                topk_vals, topk_ids, hidden_proj = self._fixed_draft_forward()
-            stage_end("draft", draft_started)
+            used_ngram = False
+            ngram_match_idx: int | None = None
+            if ngram is not None:
+                if self._active_tree_verify:
+                    hit = ngram.propose_tree(bonus, tree_size=PHYSICAL_VERIFY_TOKENS)
+                    if hit is not None:
+                        tree, ngram_match_idx = hit
+                        used_ngram = True
+                else:
+                    hit = ngram.propose_linear(bonus)
+                    if hit is not None:
+                        drafts, ngram_match_idx = hit
+                        used_ngram = True
 
-            select_started = stage_start()
-            if self._active_tree_verify:
-                tree = self.drafter.select_draft_tree(
-                    topk_vals, topk_ids, hidden_proj, bonus, temp=self.tree_temp, tree_size=PHYSICAL_VERIFY_TOKENS
-                )
+            if used_ngram:
+                ngram_hits += 1
             else:
-                drafts = self.drafter.select_draft_tokens(topk_vals, topk_ids, hidden_proj, bonus)
-            if "draft" not in self._decode_trace_ids:
-                ttnn.deallocate(topk_vals)
-                ttnn.deallocate(topk_ids)
-                ttnn.deallocate(hidden_proj)
-            stage_end("select", select_started)
+                draft_started = stage_start()
+                self._refresh_fixed_draft(bonus)
+                self._flush_host_copies()
+                if "draft" in self._decode_trace_ids:
+                    ttnn.execute_trace(self.mesh_device, self._decode_trace_ids["draft"], cq_id=0, blocking=True)
+                    topk_vals, topk_ids, hidden_proj = (
+                        self._draft_topk_vals,
+                        self._draft_topk_ids,
+                        self._draft_hidden_proj,
+                    )
+                else:
+                    topk_vals, topk_ids, hidden_proj = self._fixed_draft_forward()
+                stage_end("draft", draft_started)
+
+                select_started = stage_start()
+                if self._active_tree_verify:
+                    tree = self.drafter.select_draft_tree(
+                        topk_vals, topk_ids, hidden_proj, bonus, temp=self.tree_temp, tree_size=PHYSICAL_VERIFY_TOKENS
+                    )
+                else:
+                    drafts = self.drafter.select_draft_tokens(topk_vals, topk_ids, hidden_proj, bonus)
+                if "draft" not in self._decode_trace_ids:
+                    ttnn.deallocate(topk_vals)
+                    ttnn.deallocate(topk_ids)
+                    ttnn.deallocate(hidden_proj)
+                stage_end("select", select_started)
 
             verify_started = stage_start()
             start_pos = self._decode_absolute_position
@@ -1266,6 +1526,11 @@ class Engine:
                 emitted, visited = accept_tree(tree, target_top1, limit=room, eos=eos_ids)
                 matches = len(visited) - 1
                 accepted_counts.append(matches)
+                if used_ngram:
+                    if matches > 0:
+                        ngram_accepted += matches
+                    if ngram is not None:
+                        ngram.mark_outcome(ngram_match_idx, matches)
                 self._tree_prev = start_pos
                 self._tree_winner = int(visited[-1])
                 commit_started = stage_start()
@@ -1273,6 +1538,8 @@ class Engine:
                 stage_end("commit", commit_started)
                 committed_ids = [tree[0][idx] for idx in visited]
                 self.cached_token_ids.extend(committed_ids)
+                if ngram is not None:
+                    ngram.feed(committed_ids)
                 self.cached_next_token = int(emitted[-1])
                 generated.extend(emitted)
                 if len(generated) >= max_new_tokens or generated[-1] in eos_ids:
@@ -1287,6 +1554,11 @@ class Engine:
                 while matches < len(drafts) and drafts[matches] == target_top1[matches]:
                     matches += 1
                 accepted_counts.append(matches)
+                if used_ngram:
+                    if matches > 0:
+                        ngram_accepted += matches
+                    if ngram is not None:
+                        ngram.mark_outcome(ngram_match_idx, matches)
 
                 accepted_count = min(matches, room)
                 for index, token in enumerate(drafts[:accepted_count]):
@@ -1299,6 +1571,8 @@ class Engine:
                 stage_end("commit", commit_started)
                 committed_ids = [bonus] + drafts[:accepted_count]
                 self.cached_token_ids.extend(committed_ids)
+                if ngram is not None:
+                    ngram.feed(committed_ids)
                 self.cached_next_token = int(target_top1[committed_inputs - 1])
 
                 accepted = drafts[:accepted_count]
@@ -1356,7 +1630,7 @@ class Engine:
                 + f"accepted={sum(accepted_counts)}",
                 flush=True,
             )
-        return generated, accepted_counts
+        return generated, accepted_counts, ngram_hits, ngram_accepted
 
     @staticmethod
     def _common_prefix_len(a: list[int], b: list[int]) -> int:
@@ -1488,18 +1762,20 @@ class Engine:
         current_date: str | None = None,
         knowledge_cutoff: str | None = None,
         on_token_ids: Callable[[list[int]], None] | None = None,
+        images: list | None = None,
     ) -> GenerationResult:
         if max_new_tokens < 1:
             return GenerationResult("", [], [], 0.0, finish_reason="length")
         started = time.perf_counter()
         tokenization_started = time.perf_counter()
-        input_ids = self._tokenize(
+        input_ids, vision_embeds = self._tokenize_and_encode(
             prompt,
             tools=tools,
             reasoning_strength=reasoning_strength,
             tool_namespace_descriptions=tool_namespace_descriptions,
             current_date=current_date,
             knowledge_cutoff=knowledge_cutoff,
+            images=images,
         )
         tokenization_seconds = time.perf_counter() - tokenization_started
         prompt_tokens = [int(token) for token in input_ids[0].tolist()]
@@ -1511,11 +1787,17 @@ class Engine:
             raise ValueError(
                 f"One DFlash2 completion supports at most {DFLASH_CACHE_CAPACITY - self.dflash_config.block_size} tokens"
             )
-        prefix_reused = self._reuse_or_reset_prefix(prompt_tokens)
+        if vision_embeds is not None:
+            self._reset_session_cache()
+            prefix_reused = 0
+        else:
+            prefix_reused = self._reuse_or_reset_prefix(prompt_tokens)
         suffix = prompt_tokens[prefix_reused:]
         prefill_started = time.perf_counter()
         if suffix:
-            bonus, chunked_prefill_tokens, packed_prefill_tokens = self._append_prompt_tokens(suffix)
+            bonus, chunked_prefill_tokens, packed_prefill_tokens = self._append_prompt_tokens(
+                suffix, vision_embeds=vision_embeds
+            )
             ttnn.synchronize_device(self.mesh_device)
         else:
             bonus = self.cached_next_token
@@ -1524,7 +1806,8 @@ class Engine:
         prefill_seconds = time.perf_counter() - prefill_started if suffix else 0.0
         if bonus is None:
             raise RuntimeError("Cached prompt is missing its next-token prediction")
-        self._maybe_save_prefix_snapshot(prompt_tokens)
+        if vision_embeds is None:
+            self._maybe_save_prefix_snapshot(prompt_tokens)
 
         snapshot_started = time.perf_counter()
         target_prompt_state = self.model.clone_prefill_state()
@@ -1540,8 +1823,10 @@ class Engine:
             ttnn.synchronize_device(self.mesh_device)
             cache_snapshot_seconds = time.perf_counter() - snapshot_started
             decode_started = time.perf_counter()
+            ngram_hits = 0
+            ngram_accepted = 0
             if self.use_dflash:
-                generated, accepted_counts = self._speculative_decode(
+                generated, accepted_counts, ngram_hits, ngram_accepted = self._speculative_decode(
                     bonus,
                     max_new_tokens,
                     on_token_ids=on_token_ids,
@@ -1593,6 +1878,8 @@ class Engine:
             prefill_seconds=prefill_seconds,
             cache_snapshot_seconds=cache_snapshot_seconds,
             decode_seconds=decode_seconds,
+            ngram_hits=ngram_hits,
+            ngram_accepted=ngram_accepted,
         )
 
 
@@ -1624,23 +1911,32 @@ def _dflash_metrics(result: GenerationResult) -> dict:
         "ar_decode_tokens_per_second": result.ar_decode_tokens_per_second,
         "tokenization_seconds": result.tokenization_seconds,
         "cache_snapshot_seconds": result.cache_snapshot_seconds,
+        "ngram_hits": result.ngram_hits,
+        "ngram_accepted": result.ngram_accepted,
     }
 
 
-def build_app(engine: Engine):
+def build_app(engine: Engine, *, max_batch_size: int | None = None):
     from fastapi import FastAPI
     from fastapi.responses import StreamingResponse
 
-    app = FastAPI(title="Muse Glimmer 1.5 p150a (DFlash2)")
-    request_lock = threading.Lock()
+    app = FastAPI(title="Muse Glimmer 1.5 p150a (v11: DFlash2 + N-Gram + Batching + Vision)")
+    effective_batch = int(max_batch_size) if max_batch_size is not None else int(getattr(engine, "max_batch_size", 1))
+    scheduler = ContinuousBatchScheduler(engine, max_batch_size=effective_batch)
+    app.state.scheduler = scheduler
 
     @app.get("/health")
     def health():
+        st = scheduler.status()
         return {
             "status": "ok",
             "model": MODEL_NAME,
             "speculator": "native-dflash2" if engine.use_dflash else "none",
+            "prompt_ngram": engine.prompt_ngram,
+            "vision": engine.vision_encoder is not None,
             "max_seq_len": engine.max_seq_len,
+            "context": engine.max_seq_len,
+            **st,
         }
 
     @app.get("/v1/models")
@@ -1652,11 +1948,16 @@ def build_app(engine: Engine):
                     "id": MODEL_NAME,
                     "object": "model",
                     "owned_by": "meta-models",
+                    "capabilities": {
+                        "vision": engine.vision_encoder is not None,
+                        "tools": True,
+                        "continuous_batching": effective_batch > 1,
+                    },
                 }
             ],
         }
 
-    def generate(request: ChatRequest, active_tools, *, on_token_ids=None):
+    def _make_scheduled_request(request: ChatRequest, active_tools, *, on_token_ids=None) -> ScheduledRequest:
         ctk = request.chat_template_kwargs or {}
         effort = (
             request.reasoning_effort
@@ -1666,9 +1967,9 @@ def build_app(engine: Engine):
             or "low"
         )
         cutoff = request.cutoff_date or request.knowledge_cutoff
-        return engine.generate(
-            request.messages,
-            request.max_tokens,
+        return ScheduledRequest(
+            prompt=request.messages,
+            max_new_tokens=request.max_tokens,
             tools=active_tools,
             reasoning_strength=effort,
             tool_namespace_descriptions=request.tool_namespace_descriptions,
@@ -1676,6 +1977,17 @@ def build_app(engine: Engine):
             knowledge_cutoff=cutoff,
             on_token_ids=on_token_ids,
         )
+
+    @app.post("/v1/prefill")
+    def prefill_endpoint(request: ChatRequest):
+        from fastapi import HTTPException
+
+        try:
+            active_tools = None if request.tool_choice == "none" else request.tools
+            req = _make_scheduled_request(request, active_tools)
+            return scheduler.submit_idle_prefill(req).result()
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
 
     def stream_completion(request: ChatRequest, active_tools):
         completion_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -1690,15 +2002,20 @@ def build_app(engine: Engine):
             base["usage"] = None
         output = queue.Queue()
 
-        def run_generation():
+        req = _make_scheduled_request(
+            request,
+            active_tools,
+            on_token_ids=lambda ids: output.put(("tokens", ids)),
+        )
+        fut = scheduler.submit(req)
+
+        def _on_done(done_fut):
             try:
-                with request_lock:
-                    result = generate(request, active_tools, on_token_ids=lambda ids: output.put(("tokens", ids)))
-                output.put(("result", result))
+                output.put(("result", done_fut.result()))
             except Exception as error:
                 output.put(("error", error))
 
-        threading.Thread(target=run_generation, daemon=True, name="muse-glimmer-stream").start()
+        fut.add_done_callback(_on_done)
         decoder = IncrementalMuseResponse(engine.tokenizer)
 
         def event(payload):
@@ -1765,8 +2082,8 @@ def build_app(engine: Engine):
                     media_type="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
                 )
-            with request_lock:
-                result = generate(request, active_tools)
+            req = _make_scheduled_request(request, active_tools)
+            result = scheduler.submit(req).result()
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         message = {"role": "assistant", "content": result.text or None}
@@ -1904,6 +2221,29 @@ def run_server(args=None):
         default=1.0,
         help="Multiplier for --lora-gguf adapter weights (default: 1.0)",
     )
+    parser.add_argument(
+        "--prompt-ngram",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable host-side prompt n-gram / suffix lookup before DFlash2 (default: on)",
+    )
+    parser.add_argument(
+        "--max-batch-size",
+        type=int,
+        default=1,
+        help="Continuous-batching HTTP concurrency slots (1=single-slot 1M ring, 2..32=multi-slot dynamic KV pool)",
+    )
+    parser.add_argument(
+        "--vision-weights-path",
+        default=os.getenv("MUSE_VISION_WEIGHTS_DIR") or None,
+        help="Optional directory with BF16 ViT-G/14 vision safetensors for on-demand multimodal inputs",
+    )
+    parser.add_argument(
+        "--max-image-tokens",
+        type=int,
+        default=1024,
+        help="Maximum merged vision tokens per image (default: 1024)",
+    )
     parser.add_argument("--prompt")
     parser.add_argument("--max-new-tokens", type=int, default=64)
     parser.add_argument("--host", default="0.0.0.0")
@@ -1945,6 +2285,10 @@ def run_server(args=None):
         spec_min_accept=opts.spec_min_accept,
         lora_gguf=opts.lora_gguf,
         lora_scale=opts.lora_scale,
+        prompt_ngram=opts.prompt_ngram,
+        vision_weights_path=opts.vision_weights_path,
+        max_image_tokens=opts.max_image_tokens,
+        max_batch_size=opts.max_batch_size,
     )
     if opts.prompt is not None:
         try:

@@ -99,10 +99,15 @@ class IncrementalMuseResponse:
         return events
 
 
-def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Convert OpenAI tool history into the checkpoint chat template's form."""
+def extract_messages_and_images(
+    messages: list[dict[str, Any]],
+    *,
+    allow_images: bool = True,
+) -> tuple[list[dict[str, Any]], list[Any]]:
+    """Convert OpenAI tool + multimodal history into the checkpoint chat template's form."""
 
     normalized = copy.deepcopy(messages)
+    images: list[Any] = []
     for message in normalized:
         role = message.get("role")
         if role not in _VALID_ROLES:
@@ -111,10 +116,22 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
         content = message.get("content")
         if isinstance(content, list):
-            unsupported = [part.get("type") for part in content if part.get("type") != "text"]
-            if unsupported:
-                kinds = ", ".join(str(kind) for kind in unsupported)
-                raise ValueError(f"This text-only server does not support content types: {kinds}")
+            new_parts = []
+            for part in content:
+                ptype = part.get("type")
+                if ptype == "text":
+                    new_parts.append(part)
+                elif ptype in ("image_url", "image"):
+                    if not allow_images:
+                        raise ValueError("Vision weights are not configured; pass --vision-weights-path to enable images")
+                    src = part.get("image_url") if ptype == "image_url" else (part.get("image") or part.get("url"))
+                    if src is None:
+                        raise ValueError(f"Content part type={ptype!r} is missing image data")
+                    images.append(src)
+                    new_parts.append({"type": "image"})
+                else:
+                    raise ValueError(f"Unsupported content part type: {ptype}")
+            message["content"] = new_parts
 
         for tool_call in message.get("tool_calls") or []:
             function = tool_call.get("function", {})
@@ -127,6 +144,12 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if not isinstance(arguments, dict):
                 raise ValueError("Tool-call history arguments must decode to a JSON object")
             function["arguments"] = arguments
+    return normalized, images
+
+
+def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert OpenAI tool history into the checkpoint chat template's form (text-only)."""
+    normalized, _ = extract_messages_and_images(messages, allow_images=False)
     return normalized
 
 
